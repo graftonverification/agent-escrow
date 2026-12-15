@@ -4,9 +4,9 @@ _Last updated: 2026-12-08 (argument rules for secrets, URLs, SQL and commands; `
 
 ## Now
 
-- [x] **Merge [PR #1](https://github.com/dannicolau7/agent-escrow/pull/1)** — audit fixes, merged.
-- [x] **Merge [PR #3](https://github.com/dannicolau7/agent-escrow/pull/3)** (dev quick fixes) and **[PR #4](https://github.com/dannicolau7/agent-escrow/pull/4)** (client timeouts), merged.
-- [x] **Merge [PR #2](https://github.com/dannicolau7/agent-escrow/pull/2)** — AGENTS.md rules, `make dev`/`make demo`, end-to-end tests, lint/type CI, graceful-shutdown fix, merged.
+- [x] **Merge [PR #1](https://github.com/graftonverification/agent-escrow/pull/1)** — audit fixes, merged.
+- [x] **Merge [PR #3](https://github.com/graftonverification/agent-escrow/pull/3)** (dev quick fixes) and **[PR #4](https://github.com/graftonverification/agent-escrow/pull/4)** (client timeouts), merged.
+- [x] **Merge [PR #2](https://github.com/graftonverification/agent-escrow/pull/2)** — AGENTS.md rules, `make dev`/`make demo`, end-to-end tests, lint/type CI, graceful-shutdown fix, merged.
 - [ ] **Sync the VS Code agent:** have it pull `main` and run `make install` before building anything else. That's how it picks up `AGENTS.md`.
 - [ ] **Protect `main` on GitHub** (repo settings): require a PR with passing CI. Only the repo owner can do this.
 - [ ] **Replace the old Docker stack** still running pre-fix code on ports 4000/3000/9090: `docker compose down`, then `docker compose up -d --build` with a filled-in `.env`.
