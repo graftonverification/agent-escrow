@@ -436,6 +436,7 @@ async def process_mcp_call(
                 detail={"tool_name": tool_name, "why": "agent_disconnected"},
             )
             broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
+            _tell_it_was_withdrawn(action_id, tool_name)
             log.info("action.cancelled", extra={"action_id": action_id, "tool_name": tool_name})
         elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
             # A reviewer approved in the same instant the agent left.  The approval stands
@@ -490,6 +491,11 @@ def _not_run(rpc_id: Any, action_id: str, error_message: str, text: str, reason:
             "isError": True,
         },
     }
+
+
+def _tell_it_was_withdrawn(action_id: str, tool_name: str) -> None:
+    """The agent left or cancelled: nobody has to look at the alert any more."""
+    schedule(notify_action_resolved(action_id=action_id, tool_name=tool_name, status="CANCELLED", resolved_by="system"))
 
 
 def _expire(action_id: str, tool_name: str, timeout: float) -> bool:
@@ -659,6 +665,7 @@ def withdraw_cancelled(
                 detail={"tool_name": row["tool_name"], "why": "agent_cancelled"},
             )
             broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
+            _tell_it_was_withdrawn(action_id, row["tool_name"])
             log.info("action.cancelled", extra={"action_id": action_id, "tool_name": row["tool_name"]})
         elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
             # A reviewer approved it first: the call is running, so the upstream should hear the cancel.

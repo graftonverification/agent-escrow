@@ -93,7 +93,8 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, if a proxy in front rewrites the `Host` header. Used when checking agent signatures |
 | `ESCROW_AUDIT_SIGNING_KEY` | Path to an Ed25519 private key for signed audit checkpoints and approval receipts, which an outsider can check with the public key |
 | `ESCROW_LOG_LEVEL` | JSON log level (default `INFO`) |
-| `DASHBOARD_URL`, `SLACK_WEBHOOK_URL`, `NOTIFICATION_WEBHOOK_URL`, `PAGERDUTY_ROUTING_KEY` | Notifications |
+| `DASHBOARD_URL`, `SLACK_WEBHOOK_URL`, `NOTIFICATION_WEBHOOK_URL`, `PAGERDUTY_ROUTING_KEY` | Notifications. A PagerDuty alert opened for a held call is closed when the call is decided, times out, is withdrawn by the agent or is lost in a restart |
+| `PAGERDUTY_EVENTS_URL` | Where PagerDuty events are sent (default `https://events.pagerduty.com/v2/enqueue`). Use `https://events.eu.pagerduty.com/v2/enqueue` for an account in the EU region, and a local address when you try the proxy out with a made-up key |
 
 ### Roles
 
