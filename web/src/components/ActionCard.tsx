@@ -23,6 +23,9 @@ const CATEGORY_COLOR: Record<string, string> = {
   READ:          'text-green-400',
 }
 
+const INPUT_BOX =
+  'mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed'
+
 function relTime(iso: string): string {
   const s = Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
   if (s < 5)    return 'just now'
@@ -33,11 +36,11 @@ function relTime(iso: string): string {
 
 interface Props {
   action: EscrowAction
-  isFocused: boolean
+  isSelected: boolean
   isRejecting: boolean
   rejectReason: string
   rejectInputRef?: RefObject<HTMLInputElement | null>
-  onFocus: () => void
+  onSelect: () => void
   onApprove: () => void
   onRejectStart: () => void
   onRejectConfirm: (reason: string) => void
@@ -46,18 +49,19 @@ interface Props {
 }
 
 export default function ActionCard({
-  action, isFocused, isRejecting, rejectReason, rejectInputRef,
-  onFocus, onApprove, onRejectStart, onRejectConfirm, onRejectCancel, onRejectReasonChange,
+  action, isSelected, isRejecting, rejectReason, rejectInputRef,
+  onSelect, onApprove, onRejectStart, onRejectConfirm, onRejectCancel, onRejectReasonChange,
 }: Props) {
   const riskCls = RISK_BADGE[action.risk_level] ?? 'border-gray-700 bg-gray-900 text-gray-300'
   const catCls  = CATEGORY_COLOR[action.category] ?? 'text-gray-400'
 
   return (
     <div
-      onClick={onFocus}
+      id={`card-${action.id}`}
+      onClick={onSelect}
       className={[
         'fade-in border rounded-xl p-5 space-y-4 cursor-pointer transition-all',
-        isFocused
+        isSelected
           ? 'border-indigo-500 ring-1 ring-indigo-500/30 bg-gray-900'
           : 'border-gray-800 bg-gray-900 hover:border-gray-700',
       ].join(' ')}
@@ -72,10 +76,20 @@ export default function ActionCard({
             </span>
             <span className={`text-xs ${catCls}`}>{action.category}</span>
           </div>
-          <p className="text-xs text-gray-400">{relTime(action.created_at)}</p>
+          <p className="text-xs text-gray-400">
+            {action.submitted_by && (
+              <>asked by <span className="font-mono text-gray-300">{action.submitted_by}</span>, </>
+            )}
+            {relTime(action.created_at)}
+          </p>
+          {action.hold_rule && (
+            <p className="text-xs text-gray-400">
+              held by the rule <span className="font-mono text-gray-300">{action.hold_rule}</span>
+            </p>
+          )}
         </div>
-        {isFocused && (
-          <span className="shrink-0 text-xs text-indigo-400 font-medium">focused</span>
+        {isSelected && (
+          <span className="shrink-0 text-xs text-indigo-400 font-medium">selected</span>
         )}
       </div>
 
@@ -86,8 +100,8 @@ export default function ActionCard({
         </p>
       )}
 
-      {/* Arguments accordion */}
-      <details className="group text-xs">
+      {/* Open from the start: an approval is for exactly this input, so it must be in sight */}
+      <details open className="group text-xs">
         <summary className="cursor-pointer select-none text-gray-400 hover:text-gray-300 transition-colors list-none flex items-center gap-1">
           <svg className="w-3 h-3 transition-transform group-open:rotate-90" fill="currentColor" viewBox="0 0 20 20">
             <path fillRule="evenodd" clipRule="evenodd"
@@ -95,10 +109,15 @@ export default function ActionCard({
           </svg>
           Arguments
         </summary>
-        <pre className="mt-2 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-x-auto text-gray-300 leading-relaxed">
-          {JSON.stringify(action.raw_arguments, null, 2)}
-        </pre>
+        <pre className={INPUT_BOX}>{JSON.stringify(action.raw_arguments, null, 2)}</pre>
       </details>
+
+      {Object.keys(action.extra_inputs ?? {}).length > 0 && (
+        <div className="text-xs text-gray-400">
+          Also sent with this call, outside the arguments
+          <pre className={INPUT_BOX}>{JSON.stringify(action.extra_inputs, null, 2)}</pre>
+        </div>
+      )}
 
       {/* Approve / Reject controls */}
       <div className="flex items-center gap-3 pt-1">

@@ -34,6 +34,7 @@ Each one is covered by tests in `test_audit_fixes.py`, `test_hold_modes.py`, `te
 9. **Hold modes** (`ESCROW_HOLD_MODE`). In `wait` mode a held call runs only inside the request that is waiting for it; if that request is cancelled (client disconnect, shutdown) the action is REJECTED. In `async` mode the approved call runs in the background from the stored request (`execute_approved_async`), and `escrow_get_result` only shows an action to the agent that submitted it (or an admin). Never execute an async action that is not `APPROVED`.
 10. **No secrets in URLs or logs.** `?api_key=` is accepted only on `/api/events`. Don't log keys, tokens or full tool arguments at INFO level.
 11. **Agent signatures** (`ESCROW_AGENT_SIGNATURES`, `proxy/agent_identity.py`). The check runs on the raw body before anything reads it. Every failure returns a reason and is audited; nothing an agent sends may raise. The one-time number is spent in the database, and only after the signature is good. A signing key counts only with the API key of the agent it is registered for. Only an admin registers or revokes a signing key, only the public half is ever accepted, and a revoked key never comes back. An unknown mode refuses to start. Signatures never replace holding a risky call.
+12. **A decision is for the call the reviewer chose, with everything they approve in sight.** The dashboard keeps the selected call by its id, never by its place in the list, and selects nothing by itself (`web/src/keys.ts`, `web/src/keys.test.ts`). Whatever reaches the tool besides `arguments` is shown on the card too.
 
 ## Project map
 
@@ -50,7 +51,7 @@ Each one is covered by tests in `test_audit_fixes.py`, `test_hold_modes.py`, `te
 | Storage, audit chain | `proxy/db.py` |
 | Reviewer API, export, metrics route | `proxy/routes_ui.py` |
 | Settings, startup checks | `proxy/settings.py` |
-| Dashboard | `web/src/app/page.tsx`, `web/src/components/` |
+| Dashboard | `web/src/app/page.tsx`, `web/src/components/`, `web/src/keys.ts` (what a key press does), and `web/index.html`, the version that needs no build: change both |
 
 ## Commands
 

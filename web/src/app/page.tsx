@@ -4,6 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import ActionCard from '@/components/ActionCard'
 import AgentIdentityPanel from '@/components/AgentIdentityPanel'
 import HistoryTable from '@/components/HistoryTable'
+import { commandFor, stillSelected } from '@/keys'
 import type { AgentIdentity, EscrowAction } from '@/types'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? ''
@@ -40,10 +41,11 @@ export default function Dashboard() {
   const [pending, setPending]           = useState<EscrowAction[]>([])
   const [history, setHistory]           = useState<EscrowAction[]>([])
   const [identity, setIdentity]         = useState<AgentIdentity | null>(null)
-  const [focusedIdx, setFocusedIdx]     = useState(0)
+  const [selectedId, setSelectedId]     = useState<string | null>(null)
   const [rejectingId, setRejectingId]   = useState<string | null>(null)
   const [rejectReason, setRejectReason] = useState('')
   const [lastRefresh, setLastRefresh]   = useState('')
+  const [online, setOnline]             = useState<boolean | null>(null)   // null = no answer yet
   const [actionError, setActionError]   = useState<string | null>(null)
   const [busyId, setBusyId]             = useState<string | null>(null)
   const rejectInputRef                  = useRef<HTMLInputElement>(null)
@@ -55,12 +57,15 @@ export default function Dashboard() {
   const fetchPending = useCallback(async () => {
     if (authError) return
     try {
-      const r = await fetch(`${API}/api/pending`, { headers: authHeaders(key) })
+      const r = await fetch(`${API}/api/pending`, { headers: authHeaders(key), signal: AbortSignal.timeout(10_000) })
       if (r.status === 401 || r.status === 403) { setAuthError(true); return }
-      if (!r.ok) return
+      if (!r.ok) { setOnline(false); return }
       setPending(await r.json())
+      setOnline(true)
       setLastRefresh(new Date().toLocaleTimeString())
-    } catch {}
+    } catch {
+      setOnline(false)
+    }
   }, [key, authError])
 
   const fetchHistory = useCallback(async () => {
@@ -99,11 +104,9 @@ export default function Dashboard() {
           const msg = JSON.parse(e.data) as { type: string }
           if (msg.type === 'action_added') {
             fetchPending()
-            setLastRefresh(new Date().toLocaleTimeString())
           } else if (msg.type === 'action_resolved') {
             fetchPending()
             fetchHistory()
-            setLastRefresh(new Date().toLocaleTimeString())
           } else if (msg.type === 'agent_signature_failed' || msg.type === 'agent_keys_changed') {
             fetchIdentity()
           }
@@ -129,18 +132,23 @@ export default function Dashboard() {
     }
 
     connectSSE()
+    // An event stream whose network is gone stays "open": ask, so that the light at the top is true.
+    const check = setInterval(fetchPending, 15_000)
     return () => {
       es?.close()
+      clearInterval(check)
       if (fallbackTimer) clearInterval(fallbackTimer)
     }
   }, [key, authError, fetchPending, fetchHistory, fetchIdentity])
 
-  // Keep focusedIdx in bounds as list shrinks
+  // A selected call that is decided, times out or is withdrawn takes the selection with it.
+  const waiting = pending.map(action => action.id)
+  const selected = stillSelected(selectedId, waiting)
+
+  // Never decide on a call that is out of sight.
   useEffect(() => {
-    if (pending.length > 0 && focusedIdx >= pending.length) {
-      setFocusedIdx(pending.length - 1)
-    }
-  }, [pending.length, focusedIdx])
+    if (selected) document.getElementById(`card-${selected}`)?.scrollIntoView({ block: 'nearest' })
+  }, [selected])
 
   // Focus the reject input when it appears
   useEffect(() => {
@@ -203,41 +211,26 @@ export default function Dashboard() {
 
   const handleApprove = useCallback((id: string) => resolve(id, 'APPROVED'), [resolve])
   const handleReject  = useCallback((id: string, reason?: string) => resolve(id, 'REJECTED', reason), [resolve])
+  // Each call gets its own reason: one typed for another call must not be sent with this one.
+  const startReject   = useCallback((id: string | null) => { setRejectingId(id); setRejectReason('') }, [])
 
   // -------------------------------------------------------------------------
-  // Keyboard shortcuts: J = approve, K = reject, ↑↓ = navigate, Esc = cancel
+  // Keyboard shortcuts (keys.ts): ↑↓ = select, J = approve, K = reject, Esc = cancel
   // -------------------------------------------------------------------------
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const tag = (e.target as HTMLElement).tagName
-      if (tag === 'INPUT' || tag === 'TEXTAREA') return
-
-      if (pending.length === 0) return
-      const idx    = Math.min(focusedIdx, pending.length - 1)
-      const action = pending[idx]
-      if (!action) return
-
-      if (e.key === 'j' || e.key === 'J') {
-        e.preventDefault()
-        handleApprove(action.id)
-      } else if (e.key === 'k' || e.key === 'K') {
-        e.preventDefault()
-        setRejectingId(action.id)
-      } else if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        setFocusedIdx(i => Math.min(i + 1, pending.length - 1))
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        setFocusedIdx(i => Math.max(i - 1, 0))
-      } else if (e.key === 'Escape') {
-        setRejectingId(null)
-        setRejectReason('')
-      }
+      const command = commandFor(e, pending.map(action => action.id), selectedId)
+      if (!command) return
+      e.preventDefault()
+      if (command.kind === 'approve') handleApprove(command.id)
+      else if (command.kind === 'reject') startReject(command.id)
+      else if (command.kind === 'select') setSelectedId(command.id)
+      else startReject(null)
     }
     window.addEventListener('keydown', onKey)
     return () => window.removeEventListener('keydown', onKey)
-  }, [pending, focusedIdx, handleApprove])
+  }, [pending, selectedId, handleApprove, startReject])
 
   // -------------------------------------------------------------------------
   // Auth gate: shown when no key is stored or when a 401/403 occurs
@@ -256,11 +249,11 @@ export default function Dashboard() {
             <span className="text-xs text-gray-400 font-mono">agent-escrow</span>
           </div>
           {authError && (
-            <p className="text-sm text-red-400">Invalid or expired API key.</p>
+            <p className="text-sm text-red-400">That key was not accepted.</p>
           )}
           <p className="text-sm text-gray-400">
-            Enter your <code className="bg-gray-800 px-1 rounded text-gray-300">ESCROW_API_KEY</code> to continue.
-            Leave blank if auth is disabled.
+            Enter your own reviewer key: the approvals you give are recorded under its name.
+            Leave it blank only if the server runs without keys (development mode).
           </p>
           <input
             type="password"
@@ -273,7 +266,7 @@ export default function Dashboard() {
                 setKey(keyInput)
               }
             }}
-            placeholder="Paste API key…"
+            placeholder="Paste your reviewer key…"
             className="w-full bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-indigo-500 transition-colors"
           />
           <button
@@ -315,17 +308,29 @@ export default function Dashboard() {
 
         <div className="flex items-center gap-3 sm:gap-5 text-sm text-gray-400 whitespace-nowrap">
           <span className="flex items-center gap-1.5">
-            <span className="inline-block w-1.5 h-1.5 rounded-full bg-green-500 animate-pulse" />
-            {lastRefresh ? `updated ${lastRefresh}` : 'connecting…'}
+            <span
+              className={`inline-block w-1.5 h-1.5 rounded-full ${
+                online === null ? 'bg-gray-500' : online ? 'bg-green-500 animate-pulse' : 'bg-red-500'
+              }`}
+            />
+            {online === null && 'connecting…'}
+            {online === true && `updated ${lastRefresh}`}
+            {online === false && (
+              <span role="status" className="text-red-400">
+                no answer from the server{lastRefresh && `, list is from ${lastRefresh}`}
+              </span>
+            )}
           </span>
           {/* Keyboard hint strip */}
           <span className="hidden sm:flex items-center gap-2 text-xs text-gray-400">
+            <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">↑↓</kbd> select</span>
             <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">J</kbd> approve</span>
             <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">K</kbd> reject</span>
-            <span><kbd className="px-1.5 py-0.5 bg-gray-800 rounded border border-gray-700 font-mono">↑↓</kbd> navigate</span>
           </span>
           <button
-            onClick={() => { clearKey(); setPending([]); setHistory([]); setIdentity(null) }}
+            onClick={() => {
+              clearKey(); setPending([]); setHistory([]); setIdentity(null); setOnline(null); setLastRefresh('')
+            }}
             className="text-xs text-gray-400 hover:text-gray-400 transition-colors"
             title="Sign out"
           >
@@ -356,19 +361,19 @@ export default function Dashboard() {
             <p className="text-gray-400 text-sm">Nothing is waiting for review.</p>
           ) : (
             <div className="space-y-4">
-              {pending.map((action, idx) => (
+              {pending.map((action) => (
                 <ActionCard
                   key={action.id}
                   action={action}
-                  isFocused={idx === focusedIdx}
+                  isSelected={action.id === selected}
                   isRejecting={rejectingId === action.id}
                   rejectReason={rejectingId === action.id ? rejectReason : ''}
                   rejectInputRef={rejectingId === action.id ? rejectInputRef : undefined}
-                  onFocus={() => setFocusedIdx(idx)}
+                  onSelect={() => setSelectedId(action.id)}
                   onApprove={() => handleApprove(action.id)}
-                  onRejectStart={() => setRejectingId(action.id)}
+                  onRejectStart={() => startReject(action.id)}
                   onRejectConfirm={(reason) => handleReject(action.id, reason)}
-                  onRejectCancel={() => { setRejectingId(null); setRejectReason('') }}
+                  onRejectCancel={() => startReject(null)}
                   onRejectReasonChange={setRejectReason}
                 />
               ))}

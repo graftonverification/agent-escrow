@@ -71,7 +71,8 @@ def ensure_db() -> None:
                 hold_mode        TEXT,
                 rpc_payload      TEXT,
                 session_id       TEXT,
-                extra_inputs     TEXT
+                extra_inputs     TEXT,
+                hold_rule        TEXT
             );
             CREATE INDEX IF NOT EXISTS idx_pending_actions_status ON pending_actions(status);
             CREATE INDEX IF NOT EXISTS idx_pending_actions_created_at ON pending_actions(created_at);
@@ -116,6 +117,7 @@ def ensure_db() -> None:
             "ALTER TABLE pending_actions ADD COLUMN rpc_payload TEXT",
             "ALTER TABLE pending_actions ADD COLUMN session_id TEXT",
             "ALTER TABLE pending_actions ADD COLUMN extra_inputs TEXT",
+            "ALTER TABLE pending_actions ADD COLUMN hold_rule TEXT",
             "ALTER TABLE audit_log ADD COLUMN prev_hash TEXT",
             "ALTER TABLE audit_log ADD COLUMN hash TEXT",
         ):
@@ -151,6 +153,7 @@ def insert_action(
     rpc_payload: dict[str, Any] | None = None,
     session_id: str | None = None,
     extra_inputs: dict[str, Any] | None = None,
+    hold_rule: str | None = None,
 ) -> None:
     """Store a held action.  rpc_payload and session_id are kept so an
     async-mode action can be sent upstream later, after approval.
@@ -159,7 +162,10 @@ def insert_action(
     upstream tool if this call is approved (MRTR's `inputResponses` and
     `requestState`, and the names of any mirrored `Mcp-Param-*` headers), so an
     approval is an approval of the whole input.  NULL when there is none, which
-    is every call a 2025-era client makes."""
+    is every call a 2025-era client makes.
+
+    `hold_rule` is the rule that held the call, for the reviewer.  NULL when the
+    name of the tool alone was the reason."""
     conn = get_conn()
     with _lock:
         conn.execute(
@@ -167,8 +173,8 @@ def insert_action(
             INSERT INTO pending_actions (
                 id, rpc_id, tool_name, category, risk_level, reason,
                 raw_arguments, status, submitted_by, created_at,
-                hold_mode, rpc_payload, session_id, extra_inputs
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?)
+                hold_mode, rpc_payload, session_id, extra_inputs, hold_rule
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 action_id,
@@ -184,6 +190,7 @@ def insert_action(
                 json.dumps(rpc_payload) if rpc_payload is not None else None,
                 session_id,
                 json.dumps(extra_inputs, sort_keys=True) if extra_inputs else None,
+                hold_rule,
             ),
         )
         conn.commit()
