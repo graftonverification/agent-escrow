@@ -52,7 +52,7 @@
       "id": 2,
       "type": "stat",
       "title": "Approved",
-      "description": "Total actions approved since server start.",
+      "description": "All approved actions in the proxy's database, also from before a restart.",
       "gridPos": { "x": 6, "y": 0, "w": 6, "h": 4 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -81,7 +81,7 @@
       "id": 3,
       "type": "stat",
       "title": "Rejected",
-      "description": "Total actions rejected since server start.",
+      "description": "All rejected actions in the proxy's database, also from before a restart.",
       "gridPos": { "x": 12, "y": 0, "w": 6, "h": 4 },
       "options": {
         "reduceOptions": { "calcs": ["lastNotNull"] },
@@ -242,11 +242,11 @@
           },
           {
             "matcher": { "id": "byName", "options": "MEDIUM" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "yellow", "mode": "fixed" } }]
+            "properties": [{ "id": "color", "value": { "fixedColor": "blue", "mode": "fixed" } }]
           },
           {
             "matcher": { "id": "byName", "options": "LOW" },
-            "properties": [{ "id": "color", "value": { "fixedColor": "green", "mode": "fixed" } }]
+            "properties": [{ "id": "color", "value": { "fixedColor": "light-blue", "mode": "fixed" } }]
           }
         ]
       },

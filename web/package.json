@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "next dev -p 3000",
     "build": "next build",
+    "plain-css": "tailwindcss --content ./index.html -i src/app/globals.css -o plain.css --minify",
     "test": "tsc --module commonjs --target es2022 --esModuleInterop --skipLibCheck --types node --outDir node_modules/.cache/tests src/keys.ts src/keys.test.ts && node --test node_modules/.cache/tests/",
     "start": "next start"
   },

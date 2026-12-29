@@ -9,24 +9,44 @@ ESCROW_MODE
 
 from __future__ import annotations
 
+import ipaddress
+import math
 import os
 from pathlib import Path
 
 
+def _value(name: str, default: str) -> str:
+    """A setting, or its default when it is not set or left blank, as in a copied .env.example."""
+    return os.environ.get(name, "").strip() or default
+
+
 def mode() -> str:
-    return os.environ.get("ESCROW_MODE", "production").strip().lower() or "production"
+    return _value("ESCROW_MODE", "production").lower()
 
 
 def is_dev() -> bool:
     return mode() == "dev"
 
 
+# Settings that are a number of seconds, and their defaults.  Startup refuses any other value.
+_SECONDS = {"ESCROW_HOLD_TIMEOUT": 300.0, "ESCROW_HEARTBEAT_SECONDS": 15.0, "MCP_UPSTREAM_TIMEOUT": 30.0}
+
+
+def _seconds(name: str) -> float:
+    try:
+        return float(_value(name, str(_SECONDS[name])))
+    except ValueError:
+        return _SECONDS[name]
+
+
 def hold_timeout() -> float:
     """Seconds an action waits for a human before it is auto-rejected."""
-    try:
-        return float(os.environ.get("ESCROW_HOLD_TIMEOUT", "300"))
-    except ValueError:
-        return 300.0
+    return _seconds("ESCROW_HOLD_TIMEOUT")
+
+
+def upstream_timeout() -> float:
+    """Seconds to wait for the upstream's answer."""
+    return _seconds("MCP_UPSTREAM_TIMEOUT")
 
 
 DEFAULT_MAX_BODY_BYTES = 4 * 1024 * 1024
@@ -43,10 +63,13 @@ def max_body_bytes() -> int:
     every request.
     """
     try:
-        value = int(os.environ.get("ESCROW_MAX_BODY_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
+        value = int(_value("ESCROW_MAX_BODY_BYTES", str(DEFAULT_MAX_BODY_BYTES)))
     except ValueError:
         return DEFAULT_MAX_BODY_BYTES
     return value if value >= 1024 else DEFAULT_MAX_BODY_BYTES
+
+
+HOLD_MODES = ("wait", "async")
 
 
 def hold_mode() -> str:
@@ -62,8 +85,8 @@ def hold_mode() -> str:
             tools/list then shows no outputSchema, because the "held"
             answer is not the tool's output.
     """
-    mode = os.environ.get("ESCROW_HOLD_MODE", "wait").strip().lower()
-    return mode if mode in ("wait", "async") else "wait"
+    mode = _value("ESCROW_HOLD_MODE", "wait").lower()
+    return mode if mode in HOLD_MODES else "wait"
 
 
 AUTO_APPROVE_MODES = ("verbs", "listed")
@@ -76,9 +99,10 @@ def auto_approve_mode() -> str:
               ("get_user"). Convenient, but it trusts tool names to mean what they say.
     "listed"  only names on `always_allow`. Everything else is held, whatever it is called.
 
+    In both modes an argument `allow` rule in the policy file lets the calls it matches through.
     An unrecognised value is treated as "listed": when in doubt, hold.
     """
-    mode = os.environ.get("ESCROW_AUTO_APPROVE", "verbs").strip().lower()
+    mode = _value("ESCROW_AUTO_APPROVE", "verbs").lower()
     return mode if mode in AUTO_APPROVE_MODES else "listed"
 
 
@@ -96,7 +120,7 @@ def agent_signature_mode() -> str:
     such a value outright, so this only matters if the setting changes underneath a
     running process.
     """
-    mode = os.environ.get("ESCROW_AGENT_SIGNATURES", "off").strip().lower()
+    mode = _value("ESCROW_AGENT_SIGNATURES", "off").lower()
     return mode if mode in AGENT_SIGNATURE_MODES else "required"
 
 
@@ -113,7 +137,7 @@ def rejection_style() -> str:
 
     Either way the call does not run. An unknown value refuses to start (validate_startup).
     """
-    style = os.environ.get("ESCROW_REJECTION_STYLE", "").strip().lower() or "error"
+    style = _value("ESCROW_REJECTION_STYLE", "error").lower()
     return style if style in REJECTION_STYLES else "error"
 
 
@@ -142,10 +166,7 @@ def public_authority() -> str:
 
 
 def heartbeat_seconds() -> float:
-    try:
-        return max(1.0, float(os.environ.get("ESCROW_HEARTBEAT_SECONDS", "15")))
-    except ValueError:
-        return 15.0
+    return max(1.0, _seconds("ESCROW_HEARTBEAT_SECONDS"))
 
 
 def cors_origins() -> list[str]:
@@ -166,6 +187,46 @@ class ConfigError(RuntimeError):
     pass
 
 
+# Settings with a fixed set of values.  The first one is the default.
+_CHOICES = {
+    "ESCROW_HOLD_MODE": HOLD_MODES,
+    "ESCROW_AUTO_APPROVE": AUTO_APPROVE_MODES,
+    "ESCROW_REJECTION_STYLE": REJECTION_STYLES,
+    "ESCROW_AGENT_SIGNATURES": AGENT_SIGNATURE_MODES,
+}
+
+
+def _check_values() -> None:
+    """Refuse a value that means nothing: running on the default instead would go unnoticed."""
+    for name, allowed in _CHOICES.items():
+        value = _value(name, allowed[0]).lower()
+        if value not in allowed:
+            raise ConfigError(f"Refusing to start: {name} must be one of {', '.join(allowed)}, not {value!r}.")
+    for name, default in _SECONDS.items():
+        value = _value(name, str(default))
+        try:
+            usable = 0 < float(value) < math.inf
+        except ValueError:
+            usable = False
+        if not usable:
+            raise ConfigError(f"Refusing to start: {name} must be a number of seconds above 0, not {value!r}.")
+
+
+def refuse_open_access(host: str) -> None:
+    """Without API keys everybody is admin in dev mode, so only this computer may reach the proxy."""
+    from .auth import load_keys  # local import to avoid a cycle
+
+    try:
+        this_computer = ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        this_computer = host == "localhost"
+    if is_dev() and not load_keys() and not this_computer:
+        raise ConfigError(
+            f"Refusing to start: without API keys everybody who can reach {host} would be admin. "
+            "Set ESCROW_KEYS, or leave ESCROW_HOST at 127.0.0.1."
+        )
+
+
 def validate_startup() -> None:
     """Fail fast on unsafe production configuration."""
     from . import checkpoint  # local import to avoid a cycle
@@ -184,29 +245,23 @@ def validate_startup() -> None:
         config.load_policy()
     except config.PolicyError as exc:
         raise ConfigError(f"Refusing to start: {exc}.") from exc
-    raw_mode = os.environ.get("ESCROW_AUTO_APPROVE", "verbs").strip().lower()
-    if raw_mode not in AUTO_APPROVE_MODES:
-        raise ConfigError(
-            f"Refusing to start: ESCROW_AUTO_APPROVE must be one of {', '.join(AUTO_APPROVE_MODES)}, not {raw_mode!r}."
-        )
-    raw_style = os.environ.get("ESCROW_REJECTION_STYLE", "").strip().lower() or "error"
-    if raw_style not in REJECTION_STYLES:
-        raise ConfigError(
-            f"Refusing to start: ESCROW_REJECTION_STYLE must be one of {', '.join(REJECTION_STYLES)}, not {raw_style!r}."
-        )
-    raw_signatures = os.environ.get("ESCROW_AGENT_SIGNATURES", "off").strip().lower()
-    if raw_signatures not in AGENT_SIGNATURE_MODES:
-        raise ConfigError(
-            "Refusing to start: ESCROW_AGENT_SIGNATURES must be one of "
-            f"{', '.join(AGENT_SIGNATURE_MODES)}, not {raw_signatures!r}."
-        )
+    _check_values()
+    from . import auth  # local import to avoid a cycle
+
+    # In every mode: an entry that is dropped is an agent or a reviewer who cannot get in, and
+    # in dev mode, with no other entry left, a proxy where everybody is admin.
+    mistakes = auth.key_mistakes()
+    if mistakes:
+        raise ConfigError("Refusing to start: " + "; ".join(mistakes) + ".")
     if is_dev():
         return
-    from .auth import load_keys  # local import to avoid a cycle
 
     problems = []
-    if not load_keys():
+    keys = auth.load_keys()
+    if not keys:
         problems.append("no API keys configured (set ESCROW_KEYS or ESCROW_API_KEY)")
+    if any(auth.EXAMPLE_KEY in key for key in keys):
+        problems.append("an API key is still the published example from .env.example")
     if not os.environ.get("MCP_UPSTREAM_URL"):
         problems.append("MCP_UPSTREAM_URL is not set, so approved actions could not run")
     if problems:

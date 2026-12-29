@@ -48,7 +48,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from . import checkpoint, db
+from . import auth, checkpoint, db
 
 LABEL = "sig1"
 COVERED = '("@method" "@authority" "@path" "content-digest")'
@@ -174,7 +174,8 @@ def verify(method: str, authority: str, path: str, body: bytes, headers: Any, ag
     except (invalid, ValueError, TypeError):
         return "the signature does not match the registered key"
     # Last, and only for a signature that is otherwise good: has this exact one been used?
-    if not db.use_agent_nonce(keyid, nonce, expires_at=max(expires, created + MAX_AGE_SECONDS) + CLOCK_SKEW_SECONDS):
+    # It has to be remembered for as long as it could pass the checks above, whatever `expires` says.
+    if not db.use_agent_nonce(keyid, nonce, expires_at=created + MAX_AGE_SECONDS + CLOCK_SKEW_SECONDS):
         return "this signed request has been used before"
     return None
 
@@ -182,11 +183,15 @@ def verify(method: str, authority: str, path: str, body: bytes, headers: Any, ag
 # -- registering keys ------------------------------------------------------------------------
 
 
-def register(public_pem: str, label: str, actor: str = "cli", ip_address: str | None = None) -> str:
-    """Register a public key for an agent label. Returns its key id."""
+def _checked_label(label: str) -> str:
     label = label.strip()
-    if not re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", label):
+    if not auth.SIGNING_LABEL.fullmatch(label):
         raise IdentityError("the label must be the agent's key label: letters, digits, dot, dash or underscore")
+    return label
+
+
+def _one_spelling(public_pem: str) -> str:
+    """The key as text in its standard layout: the same key always gives the same text."""
     serialization, _, public_cls, _ = checkpoint._crypto()
     try:
         key = serialization.load_pem_public_key(public_pem.encode())
@@ -194,10 +199,26 @@ def register(public_pem: str, label: str, actor: str = "cli", ip_address: str | 
         raise IdentityError("that is not a public key in PEM form") from exc
     if not isinstance(key, public_cls):
         raise IdentityError("the key must be an Ed25519 public key")
+    return key.public_bytes(serialization.Encoding.PEM, serialization.PublicFormat.SubjectPublicKeyInfo).decode()
+
+
+def register(public_pem: str, label: str, actor: str = "cli", ip_address: str | None = None) -> str:
+    """Register a public key for an agent label. Returns its key id."""
+    label = _checked_label(label)
+    public_pem = _one_spelling(public_pem)
     keyid = checkpoint.fingerprint(public_pem)
     db.ensure_db()
     with db.transaction():
-        if not db.add_agent_key(keyid, label, public_pem.strip() + "\n"):
+        # Compared as keys, not by id: earlier versions made the id from the text as it was pasted.
+        for known in db.list_agent_keys():
+            try:
+                same = _one_spelling(known["public_key"]) == public_pem
+            except IdentityError:
+                same = False  # a stored row that is not a key lets nobody in
+            if same:
+                state = "already registered, and revoked for good" if known["revoked_at"] else "already registered"
+                raise IdentityError(f"that key is {state} (key id {known['keyid']})")
+        if not db.add_agent_key(keyid, label, public_pem):
             raise IdentityError(f"that key is already registered (key id {keyid})")
         db.insert_audit_log(
             "agent_key.registered", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "label": label}
@@ -225,6 +246,7 @@ def main(argv: list[str]) -> int:
     )
     try:
         if len(argv) == 4 and argv[0] in ("keygen", "add") and argv[2] == "--label":
+            _checked_label(argv[3])  # before a key pair is made for it
             if argv[0] == "keygen":
                 path = Path(argv[1])
                 checkpoint.keygen(path)
@@ -236,6 +258,9 @@ def main(argv: list[str]) -> int:
                 sys.stdout.write(f"private key  {argv[1]}  (give it to the agent and to nothing else)\n")
             sys.stdout.write(f"registered   {public_path} for agent {argv[3]}\n")
             sys.stdout.write(f"key id       {keyid}\n")
+            agents = {info.label for info in auth.load_keys().values() if info.role == "agent"}
+            if agents and argv[3].strip() not in agents:
+                sys.stderr.write(f"note: no agent in ESCROW_KEYS has the label {argv[3].strip()} yet\n")
             return 0
         if argv == ["list"]:
             db.ensure_db()

@@ -310,6 +310,22 @@ def _session_headers(forward_headers: dict | None) -> dict:
     return {k: lower[k] for k in ("mcp-session-id", "mcp-protocol-version") if k in lower}
 
 
+def classify_call(params: dict, forward_headers: dict | None) -> tuple[dict, dict]:
+    """What happens to a tools/call, and the input it carries outside `arguments`.
+
+    Fail closed: the classifier only reads `arguments`.  A call that carries input it has never
+    seen (`inputResponses` / `requestState`) is held for a human instead of being
+    auto-approved.  See ROADMAP.md, "Protocol 2026-07-28".
+    """
+    classification = classify_tool_call(params.get("name") or "unknown_tool", params.get("arguments") or {})
+    extra_inputs = _extra_inputs(params, forward_headers)
+    if classification["action"] == "AUTO_APPROVE" and (
+        "inputResponses" in extra_inputs or "requestState" in extra_inputs
+    ):
+        classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
+    return classification, extra_inputs
+
+
 async def process_mcp_call(
     payload: dict,
     timeout: float | None = None,  # noqa: ASYNC109 (hold timeout, not an I/O timeout)
@@ -337,16 +353,7 @@ async def process_mcp_call(
     reason = tool_args.get("reason") if isinstance(tool_args.get("reason"), str) else None
     reason = reason or "No justification provided by agent."
 
-    classification = classify_tool_call(tool_name, tool_args)
-    extra_inputs = _extra_inputs(params, forward_headers)
-    # Fail closed: the classifier only reads `arguments`.  A call that carries
-    # input it has never seen (`inputResponses` / `requestState`) is held for a
-    # human instead of being auto-approved.  See ROADMAP.md, "Protocol 2026-07-28".
-    if classification["action"] == "AUTO_APPROVE" and (
-        "inputResponses" in extra_inputs or "requestState" in extra_inputs
-    ):
-        classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
-
+    classification, extra_inputs = classify_call(params, forward_headers)
     if classification["action"] == "AUTO_APPROVE":
         matched_rule = {"rule": classification["rule"]} if "rule" in classification else {}
         extra_detail = {"extra_inputs": extra_inputs} if extra_inputs else {}

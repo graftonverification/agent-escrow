@@ -72,10 +72,12 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 
 ## Configuration
 
+Blank means the default. The proxy refuses to start, and says why, when a setting has a value it cannot use, when an entry in `ESCROW_KEYS` is mistyped, and in production with the example keys. `ESCROW_MAX_BODY_BYTES` is the one exception.
+
 | Variable | Purpose |
 |---|---|
 | `ESCROW_MODE` | `production` (default) or `dev` |
-| `ESCROW_KEYS` | `label:role:key` triples separated by `\|`. Roles: `agent`, `viewer`, `approver`, `admin` |
+| `ESCROW_KEYS` | `label:role:key` triples separated by `\|`. Roles: `agent`, `viewer`, `approver`, `admin`. The label is the name in the record, so give every agent and every person their own: two entries with the same label count as one (that is how a key is changed without a gap), and two agents that share one can read each other's results. `system` and `unknown` are taken: in the record they mean that no reviewer decided. A key under 16 characters is reported at the start (`auth.short_key`) |
 | `ESCROW_API_KEY` | Legacy single key, treated as `admin` |
 | `MCP_UPSTREAM_URL` | Streamable HTTP endpoint of the real MCP server |
 | `MCP_UPSTREAM_TOKEN` | Sent upstream as `Authorization: Bearer …` (the agent's escrow key is never forwarded) |
@@ -87,12 +89,14 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_MAX_BODY_BYTES` | Largest request body an agent may POST (default `4194304`, 4 MiB — the official MCP SDK's own limit). A bigger body is refused with HTTP **413** before it is parsed or stored, and audited as `rpc.too_large`. A value under 1024, or one that is not a number, falls back to the default. See [Limits on what an agent can send](#limits-on-what-an-agent-can-send) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
 | `ESCROW_POLICY_PATH` | Path to your own policy file. It **replaces** the shipped `proxy/policies.yaml` completely, so start from a copy of that file. Blank: the shipped file. If the named file is missing, unreadable, not a regular file or has any mistake in it, the proxy refuses to start; it never falls back to the shipped file. The path and SHA-256 of the file in use are written to the audit log at startup (`server.started`) |
-| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
+| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do, and calls that an argument `allow` rule in your policy file matches; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
 | `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access changing a call and rebuilding the log to match, but the log can then only be checked by someone who holds the secret. Do not change it for a database in use. Without it, production mode logs the warning `audit.no_key` |
 | `ESCROW_AGENT_SIGNATURES` | `off` (default), `warn` or `required`: whether each agent must sign every request with its own key. See [Agent signatures](#agent-signatures) |
-| `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, if a proxy in front rewrites the `Host` header. Used when checking agent signatures |
+| `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call. Set it when agent signatures are on: the proxy then accepts only what was signed for this host, whatever the `Host` header says |
 | `ESCROW_AUDIT_SIGNING_KEY` | Path to an Ed25519 private key for signed audit checkpoints and approval receipts, which an outsider can check with the public key |
 | `ESCROW_LOG_LEVEL` | JSON log level (default `INFO`) |
+| `FORWARDED_ALLOW_IPS` | Address or network of the TLS proxy in front (default `127.0.0.1`). `X-Forwarded-For` is believed only from there; from anywhere else the audit log shows the address that connected. See [DEPLOY.md](DEPLOY.md) |
+| `ESCROW_HOST`, `ESCROW_PORT` | For `python -m proxy` only (default `127.0.0.1` and `4000`). Without API keys it refuses to listen to anything but this computer, because in dev mode everybody is then admin |
 | `DASHBOARD_URL`, `SLACK_WEBHOOK_URL`, `NOTIFICATION_WEBHOOK_URL`, `PAGERDUTY_ROUTING_KEY` | Notifications. A PagerDuty alert opened for a held call is closed when the call is decided, times out, is withdrawn by the agent or is lost in a restart |
 | `PAGERDUTY_EVENTS_URL` | Where PagerDuty events are sent (default `https://events.pagerduty.com/v2/enqueue`). Use `https://events.eu.pagerduty.com/v2/enqueue` for an account in the EU region, and a local address when you try the proxy out with a made-up key |
 
@@ -105,7 +109,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | approver | | ✓ | ✓ | |
 | admin | ✓ | ✓ | ✓ | ✓ |
 
-Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
+Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. A request with a wrong key gets HTTP 403 and leaves a line in the log (`auth.refused`, with the caller's address and never the key). `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
 
 ## Risk classification
 
@@ -395,7 +399,7 @@ python -m proxy.agent_identity list
 python -m proxy.agent_identity revoke KEYID --reason "laptop lost"   # takes effect at once
 ```
 
-An admin can also register and revoke keys in the dashboard, under "Agent Signatures": paste the public key (the `.pub` file) and pick the agent. The private key never goes to the proxy; the dashboard stops it before it is sent and the proxy refuses it. Both changes are written to the audit log with the admin's key label. Viewers and approvers see the list but cannot change it.
+An admin can also register and revoke keys in the dashboard, under "Agent Signatures": paste the public key (the `.pub` file) and pick the agent. The private key never goes to the proxy; the dashboard stops it before it is sent and the proxy refuses it. Both changes are written to the audit log with the admin's key label. Viewers and approvers see the list but cannot change it. A revoked key cannot be registered again, whatever its file looks like; make a new pair. An agent that signs needs a label of letters, digits, dots, dashes and underscores, at most 64.
 
 The agent adds three headers to each `POST /mcp` (an HTTP Message Signature, RFC 9421, Ed25519). `proxy.agent_identity.sign_request(...)` builds them in Python; `scripts/demo_agent.py` uses it when `ESCROW_AGENT_SIGNING_KEY` (path to the private key) and `ESCROW_AGENT_KEYID` are set.
 
@@ -417,7 +421,7 @@ python -m proxy.signer                            # agent address: http://127.0.
 
 The same signer is also one program with nothing to install, for a machine with no Python (`signer/`, written in Go with its standard library only). Build it with `make signer`, or `cd signer && ./build-all.sh dist` for Linux, macOS and Windows; publishing a release attaches those files and a `SHA256SUMS` to check them against. Set the same variables and run `./escrow-signer`. Both signers behave the same, and the tests run the program against a real proxy that requires signatures.
 
-The signer adds the API key and a fresh signature to each request and passes the answer back as it arrives, including the progress stream of a held call. The agent needs no key and no code change. It listens on `127.0.0.1` only: whatever can reach that port can act as the agent, so on a shared machine set `SIGNER_LOCAL_TOKEN` and give the agent `Authorization: Bearer <that token>`. It refuses to send the API key over plain http to another machine.
+The signer adds the API key and a fresh signature to each request and passes the answer back as it arrives, including the progress stream of a held call. The agent needs no key and no code change. It listens on `127.0.0.1` only: whatever can reach that port can act as the agent, so on a shared machine set `SIGNER_LOCAL_TOKEN` and give the agent `Authorization: Bearer <that token>`. It refuses requests from web pages (with an `Origin` header, or for another host name), because any page open in a browser on that machine can reach the port. It refuses to send the API key over plain http to another machine.
 
 Refused, written to the audit log (`agent.signature_rejected`) and sent to Slack and the webhook:
 
@@ -436,7 +440,8 @@ What it does and does not do:
 - The API key is still required. A thief needs both the API key and the private key of the same agent.
 - It shows which agent sent a request and that it was not altered or replayed. It does **not** show the agent was not tricked: a manipulated agent signs a harmful request with its own valid key. Holding risky calls for a person covers that, and stays on in every mode.
 - A private key copied off the agent's machine works until you revoke it. Keep it where the agent's other secrets live, and one key per agent.
-- Clocks must agree to within a minute. Behind a proxy that rewrites `Host`, set `ESCROW_PUBLIC_AUTHORITY`.
+- Clocks must agree to within a minute.
+- Set `ESCROW_PUBLIC_AUTHORITY`. Without it the host is taken from the request itself: a request signed for another proxy that knows the same key is accepted here too, and a proxy in front that rewrites `Host` breaks every signature. The log says at the start when it is missing (`agent.signature_any_host`).
 - `warn` records `agent.signature_warning` and lets the call through. Use it to roll out, not to run.
 - The dashboard lists failed checks and registered keys under "Agent Signatures", and updates as they happen.
 - It is our own use of a public standard. No agent framework signs for you yet: use `sign_request` in Python, or the local signer for anything else.

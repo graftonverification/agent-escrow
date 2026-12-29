@@ -331,6 +331,27 @@ async def test_wait_mode_streams_progress_then_result(client, monkeypatch):
     assert messages[-1]["id"] == 1 and messages[-1]["result"]["content"][0]["text"] == "upstream did it"
 
 
+async def test_a_read_held_for_its_extra_input_streams_too(client):
+    """Regression: the check that starts the stream did not know this rule, so the agent got no
+    sign of life while it waited."""
+    call = _call("get_user", {"id": 1})
+    call["params"]["requestState"] = "s-1"
+
+    async def reject_soon():
+        for _ in range(200):
+            rows = (await client.get("/api/pending")).json()
+            if rows:
+                assert rows[0]["hold_rule"] == "unclassified-extra-inputs"
+                await client.post("/api/resolve", json={"action_id": rows[0]["id"], "decision": "REJECTED"})
+                return
+            await asyncio.sleep(0.02)
+
+    reviewer = asyncio.create_task(reject_soon())
+    r = await client.post("/mcp", json=call, headers={"Accept": "application/json, text/event-stream"})
+    await reviewer
+    assert r.headers["content-type"].startswith("text/event-stream")
+
+
 async def test_wait_mode_without_sse_accept_is_plain_json(client):
     async def approve_soon():
         for _ in range(200):

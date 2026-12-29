@@ -2,15 +2,23 @@ from __future__ import annotations
 
 import hmac
 import os
+import re
 from dataclasses import dataclass
 
 from fastapi import HTTPException, Request
 from fastapi.responses import JSONResponse
 
-from . import settings
+from . import db, settings
+from .logs import log
 
 _PUBLIC_PREFIXES = ("/ui", "/health", "/docs", "/openapi.json", "/redoc")
 _VALID_ROLES = ("agent", "viewer", "approver", "admin")
+
+# Only an agent with a label like this can have a signing key (see agent_identity.register).
+SIGNING_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
+# Part of every key in .env.example, so everybody knows them.
+EXAMPLE_KEY = "CHANGE_ME"
+_SHORT_KEY = 16
 
 # EventSource can't send headers, so the SSE stream is the only endpoint that
 # accepts the key as ?api_key=.  Everywhere else a key in the URL is ignored,
@@ -50,6 +58,37 @@ def load_keys() -> dict[str, _KeyInfo]:
 _load_keys = load_keys
 
 
+def key_mistakes() -> list[str]:
+    """What is wrong with ESCROW_KEYS. By number only: a mistyped entry can have its key anywhere."""
+    mistakes: list[str] = []
+    seen: dict[str, int] = {}
+    signing = settings.agent_signature_mode() != "off"
+    entries = [e.strip() for e in os.environ.get("ESCROW_KEYS", "").split("|") if e.strip()]
+    for number, entry in enumerate(entries, 1):
+        label, role, key = ([p.strip() for p in entry.split(":", 2)] + ["", "", ""])[:3]
+        name = f"entry {number} of ESCROW_KEYS"
+        if not (label and role and key):
+            mistakes.append(f"{name} is not label:role:key")
+        elif role not in _VALID_ROLES:
+            mistakes.append(f"{name} has a role that is not one of {', '.join(_VALID_ROLES)}")
+        elif label.lower() in db.NOT_A_REVIEWER:
+            mistakes.append(f"{name} has a label that the record uses for 'no reviewer' (system or unknown)")
+        elif key in seen:
+            mistakes.append(f"{name} has the same key as entry {seen[key]}")
+        elif signing and role == "agent" and not SIGNING_LABEL.fullmatch(label):
+            mistakes.append(
+                f"{name} is an agent that can never sign (ESCROW_AGENT_SIGNATURES is on): its label may have "
+                "only letters, digits, dot, dash and underscore, and at most 64 of them"
+            )
+        seen.setdefault(key, number)
+    return mistakes
+
+
+def short_keys() -> list[str]:
+    """Labels whose key is short enough to guess."""
+    return sorted(info.label for key, info in load_keys().items() if len(key) < _SHORT_KEY)
+
+
 def _lookup(keys: dict[str, _KeyInfo], token: str) -> _KeyInfo | None:
     """Constant-time comparison against every configured key."""
     found: _KeyInfo | None = None
@@ -82,7 +121,7 @@ async def api_key_middleware(request: Request, call_next):
       no keys, production      → 503 (misconfigured; never fail open)
       valid token              → role from key table
       missing token            → 401
-      unknown token            → 403
+      unknown token            → 403, and a line in the log
     """
     path = request.url.path
 
@@ -114,6 +153,8 @@ async def api_key_middleware(request: Request, call_next):
 
     info = _lookup(keys, token)
     if not info:
+        # In the log only: anybody can cause this, and the audit log is never deleted.
+        log.warning("auth.refused", extra={"ip_address": request.client.host if request.client else None})
         return JSONResponse(status_code=403, content={"detail": "Invalid API key"})
 
     request.state.role = info.role

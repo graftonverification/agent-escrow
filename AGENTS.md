@@ -13,7 +13,7 @@ AgentEscrow is a **security product**: it holds risky AI-agent tool calls until 
   ```
   If `make check` fails, fix it. Don't skip, weaken or delete a test to make it pass.
 - **Every bug fix gets a regression test. Every feature gets tests**, including one for the failure or unauthorized path.
-- When behaviour or config changes, update `README.md`, `DEPLOY.md` and `.env.example` in the same PR.
+- When behaviour or config changes, update `README.md`, `DEPLOY.md` and `.env.example` in the same PR. A new setting is read in `proxy/settings.py`, with blank as the default and a refusal to start for a value that means nothing, and is passed on in `docker-compose.yml` (`test_settings.py` compares the lists).
 - **Tests and trials stay on this computer.** `conftest.py` refuses every connection to another computer and fails the test that tried. It cannot watch a server you start yourself: a made-up `PAGERDUTY_ROUTING_KEY` still sends to the real PagerDuty. Before you start one with alerts on, point `PAGERDUTY_EVENTS_URL`, `SLACK_WEBHOOK_URL` and `NOTIFICATION_WEBHOOK_URL` at a local address (`scripts/fake_upstream.py` accepts events at `/alerts`).
 
 ## Invariants — never break these

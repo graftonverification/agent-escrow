@@ -453,6 +453,10 @@ def use_agent_nonce(keyid: str, nonce: str, expires_at: int) -> bool:
     return cur.rowcount > 0
 
 
+# `resolved_by` when nobody with a key decided: the proxy's own rejections, and a request with no
+# known key.  A person or an agent cannot have these labels (see auth.key_mistakes).
+NOT_A_REVIEWER = ("", "system", "unknown")
+
 # Internal columns never returned by the reviewer API.
 _PRIVATE_COLUMNS = ("rpc_payload", "session_id")
 

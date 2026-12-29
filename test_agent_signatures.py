@@ -294,6 +294,53 @@ def test_registering_refuses_what_is_not_an_ed25519_public_key(client, tmp_path)
         agent_identity.revoke("sha256:nope", "x")
 
 
+def _another_layout(pem: str) -> str:
+    """The same key as other text: Windows line ends, and the body broken over more lines."""
+    first, body, last = pem.strip().splitlines()
+    return "\r\n".join(["my laptop", first, body[:20], body[20:], last, ""])
+
+
+def test_a_revoked_key_does_not_come_back_as_other_text(client, agent, tmp_path):
+    """Regression: the key id was made from the text of the file, so the same key with other
+    line ends got a new id, and worked again."""
+    public = (tmp_path / "billing.key.pub").read_text()
+    with pytest.raises(agent_identity.IdentityError, match=f"already registered .*{agent[1]}"):
+        agent_identity.register(_another_layout(public), "billing")
+    agent_identity.revoke(agent[1], "laptop lost")
+    with pytest.raises(agent_identity.IdentityError, match=f"revoked for good .*{agent[1]}"):
+        agent_identity.register(_another_layout(public), "billing")
+    assert len(db.list_agent_keys()) == 1
+
+
+def test_a_key_that_an_earlier_version_registered_under_another_id_is_recognised(client, tmp_path):
+    checkpoint.keygen(tmp_path / "old.key")
+    public = (tmp_path / "old.key.pub").read_text()
+    pasted = _another_layout(public).strip() + "\n"
+    db.add_agent_key(checkpoint.fingerprint(pasted), "billing", pasted)
+    db.add_agent_key("not-a-key", "billing", "someone changed this row")
+    with pytest.raises(agent_identity.IdentityError, match=checkpoint.fingerprint(pasted)):
+        agent_identity.register(public, "billing")
+
+
+async def test_a_signature_with_a_huge_expiry_works_once_like_any_other(client, agent):
+    """Regression: the number did not fit into the database, and the check crashed."""
+    headers = _signed(agent, lifetime=10**30)
+    assert (await _send(client, headers)).status_code == 200
+    await _refused(client, headers, "used before")
+
+
+def test_a_label_that_cannot_have_a_key_is_refused_before_a_key_is_made(client, tmp_path, capsys):
+    assert agent_identity.main(["keygen", str(tmp_path / "bot.key"), "--label", "billing bot"]) == 1
+    assert "label" in capsys.readouterr().err and not (tmp_path / "bot.key").exists()
+
+
+def test_the_command_line_says_when_no_agent_has_the_label(client, tmp_path, capsys):
+    assert agent_identity.main(["keygen", str(tmp_path / "a.key"), "--label", "biling"]) == 0
+    assert "no agent in ESCROW_KEYS has the label biling" in capsys.readouterr().err
+    assert agent_identity.main(["keygen", str(tmp_path / "b.key"), "--label", "billing"]) == 0
+    assert capsys.readouterr().err == ""
+
+
 def test_the_command_line_registers_lists_and_revokes(client, tmp_path, capsys):
     key = tmp_path / "bot.key"
     assert agent_identity.main(["keygen", str(key), "--label", "billing"]) == 0
@@ -314,6 +361,11 @@ def test_the_command_line_registers_lists_and_revokes(client, tmp_path, capsys):
 # -- what a reviewer sees ------------------------------------------------------------------------
 
 VIEWER = {"X-Api-Key": "rita-secret"}
+
+
+async def test_only_agents_that_can_have_a_signing_key_are_offered(client, monkeypatch):
+    monkeypatch.setenv("ESCROW_KEYS", KEYS + "|billing bot:agent:third-secret")
+    assert (await client.get("/api/agent-identity", headers=VIEWER)).json()["agents"] == ["billing", "other"]
 
 
 async def test_the_reviewer_sees_the_mode_the_keys_and_the_failed_checks(client, agent):

@@ -301,6 +301,52 @@ func TestTheLocalTokenKeepsOtherProgramsOut(t *testing.T) {
 	}
 }
 
+func TestAWebPageCannotUseTheSigner(t *testing.T) {
+	stub := newStub(t, func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write([]byte("{}")) })
+	signer := signerFor(t, stub.URL, nil)
+	port := signer.URL[strings.LastIndex(signer.URL, ":"):]
+	cases := []struct {
+		host, origin string
+		status       int
+	}{
+		{"127.0.0.1" + port, "https://evil.example", 403}, // sent without asking first (no preflight)
+		{"127.0.0.1" + port, "null", 403},
+		{"127.0.0.1" + port, signer.URL, 403},
+		{"evil.example" + port, "", 403}, // a page whose own name was pointed at this machine
+		{"127.0.0.1" + port, "", 200},
+		{"localhost" + port, "", 200},
+		{"LOCALHOST", "", 200},
+		{"[::1]" + port, "", 200},
+	}
+	for _, c := range cases {
+		req, _ := http.NewRequest(http.MethodPost, signer.URL+"/mcp", strings.NewReader("{}"))
+		req.Host = c.host
+		req.Header.Set("Content-Type", "text/plain")
+		if c.origin != "" {
+			req.Header.Set("Origin", c.origin)
+		}
+		res, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		res.Body.Close()
+		if res.StatusCode != c.status {
+			t.Errorf("host %q origin %q: %d, want %d", c.host, c.origin, res.StatusCode, c.status)
+		}
+		select {
+		case <-stub.seen:
+			<-stub.body
+			if c.status != 200 {
+				t.Errorf("host %q origin %q reached the proxy", c.host, c.origin)
+			}
+		default:
+			if c.status == 200 {
+				t.Errorf("host %q did not reach the proxy", c.host)
+			}
+		}
+	}
+}
+
 func TestAProxyThatCannotBeReachedIsAnErrorThatShowsNothing(t *testing.T) {
 	stub := newStub(t, func(http.ResponseWriter, *http.Request) {})
 	address := stub.URL

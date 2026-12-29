@@ -15,22 +15,33 @@ services:
       - escrow-data:/data
       # Your own policy file (see DEPLOY.md "Policies"); set ESCROW_POLICY_PATH=/config/policies.yaml
       # - ./policies.yaml:/config/policies.yaml:ro
+      # A key for signed checkpoints and receipts; set ESCROW_AUDIT_SIGNING_KEY=/config/audit-signing.key
+      # (user id 1001 in the container must be able to read it)
+      # - ./audit-signing.key:/config/audit-signing.key:ro
+    # Every setting in .env.example has to be named here, or it has no effect (test_settings.py).
     environment:
       - ESCROW_MODE=${ESCROW_MODE:-production}
       # Blank = the policy shipped in the image. A missing or broken file stops the proxy.
       - ESCROW_POLICY_PATH=${ESCROW_POLICY_PATH:-}
+      - ESCROW_AUTO_APPROVE=${ESCROW_AUTO_APPROVE:-}
       # Named keys: pipe-separated label:role:key triples (roles: agent, viewer, approver, admin)
       - ESCROW_KEYS=${ESCROW_KEYS:-}
       - ESCROW_API_KEY=${ESCROW_API_KEY:-}
+      - ESCROW_AGENT_SIGNATURES=${ESCROW_AGENT_SIGNATURES:-}
+      - ESCROW_PUBLIC_AUTHORITY=${ESCROW_PUBLIC_AUTHORITY:-}
       # Upstream MCP server (Streamable HTTP) and its own credential
       - MCP_UPSTREAM_URL=${MCP_UPSTREAM_URL:-}
       - MCP_UPSTREAM_TOKEN=${MCP_UPSTREAM_TOKEN:-}
       - MCP_UPSTREAM_TIMEOUT=${MCP_UPSTREAM_TIMEOUT:-30}
       - ESCROW_HOLD_TIMEOUT=${ESCROW_HOLD_TIMEOUT:-300}
       - ESCROW_HOLD_MODE=${ESCROW_HOLD_MODE:-wait}
+      - ESCROW_REJECTION_STYLE=${ESCROW_REJECTION_STYLE:-}
       - ESCROW_HEARTBEAT_SECONDS=${ESCROW_HEARTBEAT_SECONDS:-15}
+      - ESCROW_MAX_BODY_BYTES=${ESCROW_MAX_BODY_BYTES:-}
       - ESCROW_CORS_ORIGINS=${ESCROW_CORS_ORIGINS:-}
+      - FORWARDED_ALLOW_IPS=${FORWARDED_ALLOW_IPS:-127.0.0.1}
       - ESCROW_AUDIT_KEY=${ESCROW_AUDIT_KEY:-}
+      - ESCROW_AUDIT_SIGNING_KEY=${ESCROW_AUDIT_SIGNING_KEY:-}
       - ESCROW_LOG_LEVEL=${ESCROW_LOG_LEVEL:-INFO}
       # Notifications
       - DASHBOARD_URL=${DASHBOARD_URL:-http://localhost:4000/ui/}

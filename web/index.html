@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Grafton Approvals — Reviewer</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Made by `npm run plain-css`. Nothing here comes from another site: the reviewer's key is in this page. -->
+  <link rel="stylesheet" href="plain.css">
   <style>
     @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
     .fade-in { animation: fadeIn 0.18s ease-out; }
@@ -31,6 +32,7 @@
         <span id="live-dot" class="pulse-dot inline-block w-1.5 h-1.5 rounded-full bg-green-500"></span>
         <span id="last-refresh">connecting…</span>
       </span>
+      <button id="sign-out" onclick="signOut()" class="hidden hover:text-gray-200 transition-colors">sign out</button>
       <a href="/docs" target="_blank" class="hover:text-gray-200 transition-colors">API docs ↗</a>
     </div>
   </header>
@@ -106,8 +108,11 @@
       if (askedForKey) return;
       askedForKey = true;
       const k = prompt((msg ? msg + '\n\n' : '') + 'Enter your Grafton Approvals API key (leave blank if auth is disabled):', apiKey());
-      if (k !== null) { localStorage.setItem(KEY_STORAGE, k.trim()); askedForKey = false; }
+      if (k !== null) { localStorage.setItem(KEY_STORAGE, k.trim()); askedForKey = false; showSignOut(); }
     }
+    function showSignOut() { document.getElementById('sign-out').classList.toggle('hidden', !apiKey()); }
+    function signOut() { localStorage.removeItem(KEY_STORAGE); location.reload(); }
+    showSignOut();
     async function api(path, opts = {}) {
       const headers = Object.assign({}, opts.headers || {});
       if (apiKey()) headers['X-Api-Key'] = apiKey();

@@ -83,13 +83,6 @@ def no_answer(rpc_id: Any) -> ForwardResult:
     return _unknown(rpc_id, -32004, "The upstream MCP server accepted the call but sent no result.")
 
 
-def _upstream_timeout() -> float:
-    try:
-        return float(os.environ.get("MCP_UPSTREAM_TIMEOUT", "30"))
-    except ValueError:
-        return 30.0
-
-
 def _clean_text(text: str) -> str:
     """Upstream text is untrusted: keep printable characters only, and not too many."""
     cleaned = "".join(ch if ch.isprintable() else " " for ch in text)
@@ -203,7 +196,7 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
     if _test_transport is not None:
         client_kwargs["transport"] = _test_transport
 
-    timeout = _upstream_timeout()
+    timeout = settings.upstream_timeout()
 
     # Encode the request here, outside the block below, so that a request we cannot encode is
     # never reported as a bad reply from the upstream. /mcp refuses such bodies at the door;
@@ -297,7 +290,7 @@ async def end_session(headers: dict | None) -> EndSessionResult:
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.delete(upstream_url, headers=out_headers, timeout=_upstream_timeout())
+            resp = await client.delete(upstream_url, headers=out_headers, timeout=settings.upstream_timeout())
     except httpx.TimeoutException:
         return EndSessionResult(504, None, "Upstream MCP server timed out; the session may or may not have ended.")
     except httpx.RequestError:

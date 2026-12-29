@@ -16,7 +16,7 @@ from . import metrics as _metrics
 from . import receipt as _receipt
 from . import safe_json as _safe_json
 from . import settings as _settings
-from .auth import load_keys, require_admin, require_approver, require_viewer
+from .auth import SIGNING_LABEL, load_keys, require_admin, require_approver, require_viewer
 from .db import get_audit_log, get_pending_actions, get_resolved_history
 from .events import broadcast, subscribe
 from .logs import log
@@ -174,7 +174,9 @@ def agent_identity_overview(request: Request, limit: int = Query(25, ge=1, le=20
         "keys": keys,
         "failures": failures[:limit],
         # Labels only, never the API keys themselves: what a signing key can be registered for.
-        "agents": sorted({info.label for info in load_keys().values() if info.role == "agent"}),
+        "agents": sorted(
+            {i.label for i in load_keys().values() if i.role == "agent" and SIGNING_LABEL.fullmatch(i.label)}
+        ),
         "can_manage": getattr(request.state, "role", None) == "admin",
     }
 

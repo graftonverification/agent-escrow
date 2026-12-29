@@ -14,8 +14,8 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 
 from . import agent_identity, db, logs, mirrored_headers, safe_json, settings
-from .auth import api_key_middleware, require_agent
-from .config import classify_tool_call, load_policy, policy_source
+from .auth import api_key_middleware, require_agent, short_keys
+from .config import load_policy, policy_source
 from .events import broadcast
 from .forwarder import end_session, forward_full
 from .logs import log
@@ -23,6 +23,7 @@ from .notifications import finish, notify_action_resolved, notify_agent_signatur
 from .proxy_engine import (
     RESULT_TOOL,
     RESULT_TOOL_DEFINITION,
+    classify_call,
     close_unfinished,
     expire_async_holds,
     get_result,
@@ -96,11 +97,8 @@ async def lifespan(app: FastAPI):
             "policy_path": policy.get("path"),
         },
     )
-    if not settings.is_dev() and not os.environ.get("ESCROW_AUDIT_KEY"):
-        log.warning(
-            "audit.no_key",
-            extra={"why": "ESCROW_AUDIT_KEY is not set: who can write to the database can change calls and log alike"},
-        )
+    if not settings.is_dev():
+        _warn_about_weak_settings()
     sweeper = asyncio.create_task(_sweep_expired_holds())
     yield
     sweeper.cancel()
@@ -109,6 +107,24 @@ async def lifespan(app: FastAPI):
     # An approved call that is still running upstream gets its "interrupted" record now.
     await interrupt_running()
     await finish()
+
+
+def _warn_about_weak_settings() -> None:
+    if not os.environ.get("ESCROW_AUDIT_KEY"):
+        log.warning(
+            "audit.no_key",
+            extra={"why": "ESCROW_AUDIT_KEY is not set: who can write to the database can change calls and log alike"},
+        )
+    if labels := short_keys():
+        log.warning("auth.short_key", extra={"labels": labels, "why": "an API key this short can be guessed"})
+    if settings.agent_signature_mode() != "off" and not settings.public_authority():
+        log.warning(
+            "agent.signature_any_host",
+            extra={
+                "why": "ESCROW_PUBLIC_AUTHORITY is not set: a request signed for another proxy "
+                "that knows the same key is accepted here too"
+            },
+        )
 
 
 async def _tell_they_were_lost(action_ids: list[str]) -> None:
@@ -380,7 +396,7 @@ async def handle_mcp(request: Request):
     if (
         settings.hold_mode() == "wait"
         and "text/event-stream" in request.headers.get("accept", "")
-        and classify_tool_call(params["name"], args)["action"] == "HOLD"
+        and classify_call(params, dict(request.headers))[0]["action"] == "HOLD"
     ):
         meta = params.get("_meta")
         token = meta.get("progressToken") if isinstance(meta, dict) else None

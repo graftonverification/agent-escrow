@@ -33,7 +33,8 @@ USER escrow
 
 EXPOSE 4000
 
-# --proxy-headers so client IPs in the audit log are correct behind a TLS proxy.
+# --proxy-headers so client IPs in the audit log are correct behind a TLS proxy, once
+# FORWARDED_ALLOW_IPS names the address of that proxy (see DEPLOY.md).
 # One worker only: held actions live in this process (see DEPLOY.md).
 # --timeout-graceful-shutdown: held requests would otherwise keep the server
 # alive for the whole hold timeout on restart; after 5 s they are cancelled,

@@ -15,8 +15,9 @@
 //	SIGNER_LOCAL_TOKEN         optional: require `Authorization: Bearer <this>` from the agent
 //
 // It listens on 127.0.0.1 only, and that cannot be changed: whatever can reach this port
-// can act as the agent. It refuses to send the API key over plain http to another machine.
-// It uses the Go standard library only.
+// can act as the agent. A request that comes from a web page is refused, because any page
+// open in a browser on this machine can reach the port. It refuses to send the API key over
+// plain http to another machine. It uses the Go standard library only.
 package main
 
 import (
@@ -185,6 +186,13 @@ func rpcError(w http.ResponseWriter, status int, message string) {
 	})
 }
 
+// fromAWebPage: browsers add Origin to every such POST. The Host check stops a page whose own
+// host name was pointed at this machine (DNS rebinding).
+func fromAWebPage(r *http.Request) bool {
+	host, err := url.Parse("//" + r.Host)
+	return len(r.Header.Values("Origin")) > 0 || err != nil || !localHosts[strings.ToLower(host.Hostname())]
+}
+
 func newHandler(cfg *config, client *http.Client) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
@@ -198,6 +206,10 @@ func newHandler(cfg *config, client *http.Client) http.Handler {
 	mux.HandleFunc("/mcp", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			rpcError(w, http.StatusMethodNotAllowed, "The signer forwards POST only.")
+			return
+		}
+		if fromAWebPage(r) {
+			rpcError(w, http.StatusForbidden, "The signer works for programs on this machine, not for web pages.")
 			return
 		}
 		if cfg.localToken != "" {
