@@ -374,6 +374,7 @@ async def process_mcp_call(
             rpc_payload=payload,
             session_id=session.get("mcp-session-id"),
             extra_inputs=extra_inputs or None,
+            hold_rule=classification.get("rule"),
         )
         db.insert_audit_log(
             "action.created",

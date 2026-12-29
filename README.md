@@ -38,7 +38,7 @@ make dev         # proxy (dev mode) + fake MCP server on http://127.0.0.1:4000
 make demo        # in a second terminal: an agent sends safe and risky calls
 ```
 
-Approve or reject the held calls at http://127.0.0.1:4000/ui/ (`J` / `K`). `make help` lists every command; `make check` runs what CI runs. Coding agents must follow [AGENTS.md](AGENTS.md).
+Approve or reject the held calls at http://127.0.0.1:4000/ui/ (`↓` selects a call, `J` approves it, `K` rejects it). `make help` lists every command; `make check` runs what CI runs. Coding agents must follow [AGENTS.md](AGENTS.md).
 
 Without make: `pip install -r requirements-dev.txt && python -m proxy`.
 
@@ -412,13 +412,19 @@ What it does and does not do:
 
 ## Reviewer dashboard
 
+A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`).
+
 | Key | Action |
 |-----|--------|
-| `J` | Approve the focused action |
-| `K` | Reject the focused action (prompts for reason) |
-| `↑` / `↓` | Navigate between pending cards |
+| `↑` / `↓` | Select a call (a click does the same) |
+| `J` | Approve the selected call |
+| `K` | Reject the selected call (asks for a reason) |
 | `Enter` | Confirm rejection |
 | `Esc` | Cancel rejection |
+
+Nothing is selected until you select it. When the selected call is decided, times out or is withdrawn, nothing is selected again: `J` never moves on to the next call by itself. A key that is held down counts once, and `Ctrl`, `Cmd` and `Alt` combinations stay with the browser.
+
+The light in the header turns red when the server does not answer; the list below it is then out of date.
 
 ## Project layout
 

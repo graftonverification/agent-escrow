@@ -6,6 +6,10 @@ export interface EscrowAction {
   risk_level: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
   reason: string | null
   raw_arguments: Record<string, unknown>
+  // Everything else that reaches the tool with this call; empty for most calls.
+  extra_inputs?: Record<string, unknown>
+  // The rule that held it. Absent when the name of the tool was enough.
+  hold_rule?: string | null
   status: string
   rejection_reason: string | null
   submitted_by: string | null

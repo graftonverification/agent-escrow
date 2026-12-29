@@ -35,7 +35,7 @@ from httpx import ASGITransport, AsyncClient
 
 import proxy.forwarder as forwarder_module
 from conftest import wait_until_held
-from proxy import db, mirrored_headers
+from proxy import db, mirrored_headers, proxy_engine
 from proxy.main import app
 from proxy.proxy_engine import EXECUTION_WAITERS, resolve_waiter
 
@@ -748,3 +748,42 @@ async def test_rows_stored_before_extra_inputs_existed_still_load(client):
     row = next(r for r in db.get_pending_actions() if r["id"] == "act_old")
     assert row["extra_inputs"] == {}  # the reviewer API sees no extra inputs
     assert row["raw_arguments"] == {"id": 1}
+
+
+@pytest.mark.parametrize(
+    ("tool", "arguments", "more", "rule"),
+    [
+        ("run_query", {"sql": "DROP TABLE customers"}, {}, "sql-destructive"),
+        ("get_user", {"id": 1}, {"requestState": "opaque"}, "unclassified-extra-inputs"),
+        ("delete_user", {"id": 1}, {}, None),  # the name alone holds it
+    ],
+)
+async def test_the_reviewer_is_told_who_asks_and_which_rule_held_the_call(client, tool, arguments, more, rule):
+    payload = _call(tool, arguments)
+    payload["params"].update(more)
+    task = asyncio.create_task(proxy_engine.process_mcp_call(payload, submitted_by="billing-bot"))
+    await wait_until_held(1)
+    row = (await client.get("/api/pending")).json()[0]
+    assert (row["submitted_by"], row["hold_rule"]) == ("billing-bot", rule)
+    assert row["extra_inputs"] == more
+    await client.post("/api/resolve", json={"action_id": row["id"], "decision": "REJECTED"})
+    await task
+
+
+async def test_a_database_without_the_rule_column_is_brought_up_to_date(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "old.db")
+    db.init_db()
+    db.get_conn().execute("ALTER TABLE pending_actions DROP COLUMN hold_rule")
+    db.get_conn().commit()
+    db.init_db()
+    db.insert_action(
+        action_id="act_1",
+        rpc_id="1",
+        tool_name="t",
+        category="c",
+        risk_level="HIGH",
+        reason="",
+        args={},
+        hold_rule="my-rule",
+    )
+    assert db.get_pending_actions()[0]["hold_rule"] == "my-rule"

@@ -56,6 +56,8 @@ check: lint  ## Everything CI runs (lint, types, all tests)
 	@if command -v go >/dev/null 2>&1; then \
 	  cd signer && test -z "$$(gofmt -l .)" && go vet ./... && go test ./...; \
 	else echo "Go is not installed: the signer program's tests were skipped (CI runs them)"; fi
+	@if [ -d web/node_modules ]; then cd web && npm test --silent; \
+	else echo "web/node_modules is missing: the dashboard's tests were skipped (CI runs them)"; fi
 	$(PY) -m pytest
 
 signer:  ## Build the signer program for this machine into signer/escrow-signer
