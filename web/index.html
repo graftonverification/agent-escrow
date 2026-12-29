@@ -212,6 +212,9 @@
           ${a.problem
             ? `<p role="alert" class="text-sm text-red-300 bg-red-950 border border-red-700 rounded-lg p-3">Do not rely on what is shown here: ${esc(a.problem)}. It cannot be approved. Find out who can change the database.</p>`
             : ''}
+          ${a.own_call && !a.problem
+            ? `<p class="text-sm text-amber-300 bg-amber-950 border border-amber-600 rounded-lg p-3">This call was sent under your own name. Somebody else has to approve it.</p>`
+            : ''}
 
           <!-- agent reason -->
           ${a.reason && a.reason !== 'No justification provided by agent.'
@@ -236,7 +239,7 @@
 
           <!-- actions -->
           <div class="flex items-center gap-3 pt-1">
-            <button onclick="approve(idOf(this))" ${a.problem ? 'disabled' : ''}
+            <button onclick="approve(idOf(this))" ${a.problem || a.own_call ? 'disabled' : ''}
               class="px-4 py-2 bg-green-800 hover:bg-green-700 active:bg-green-900 text-green-100 text-sm rounded-lg font-medium transition-colors disabled:opacity-40 disabled:pointer-events-none">
               Approve
             </button>

@@ -103,6 +103,12 @@ export default function ActionCard({
         </p>
       )}
 
+      {action.own_call && !action.problem && (
+        <p className="text-sm text-amber-300 bg-amber-950 border border-amber-600 rounded-lg p-3">
+          This call was sent under your own name. Somebody else has to approve it.
+        </p>
+      )}
+
       {/* Agent reason */}
       {action.reason && action.reason !== 'No justification provided by agent.' && (
         <p className="text-sm text-gray-300 italic border-l-2 border-gray-700 pl-3">

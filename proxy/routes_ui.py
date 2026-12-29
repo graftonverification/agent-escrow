@@ -16,7 +16,7 @@ from . import metrics as _metrics
 from . import receipt as _receipt
 from . import safe_json as _safe_json
 from . import settings as _settings
-from .auth import SIGNING_LABEL, load_keys, require_admin, require_approver, require_viewer
+from .auth import SIGNING_LABEL, is_own_call, load_keys, require_admin, require_approver, require_viewer
 from .db import get_audit_log, get_pending_actions, get_resolved_history
 from .events import broadcast, subscribe
 from .logs import log
@@ -33,10 +33,13 @@ class ResolveRequest(BaseModel):
 
 
 @router.get("/api/pending", dependencies=[Depends(require_viewer)])
-def list_pending() -> JSONResponse:
+def list_pending(request: Request) -> JSONResponse:
     db.ensure_db()
     # Cleaned for display: one row that cannot be encoded must not hide every other row.
-    rows = [{**action, "shown": _shown(action)} for action in _safe_json.clean(get_pending_actions())]
+    rows = [
+        {**action, "shown": _shown(action), "own_call": is_own_call(request, action["submitted_by"])}
+        for action in _safe_json.clean(get_pending_actions())
+    ]
     # A finished response: made from plain rows, a long call would keep every other request waiting.
     return JSONResponse(rows)
 
@@ -51,13 +54,19 @@ def _shown(action: dict) -> dict[str, str]:
     }
 
 
-def _refusal(waiting: dict, decision: str) -> str | None:
-    """Why this decision cannot be taken: the call is not the one in the log, or it was decided."""
+def _refusal(waiting: dict, decision: str, request: Request) -> str | None:
+    """Why this decision cannot be taken: the call is not the one in the log, it was decided, or
+    it would be approved by its own sender."""
     problem = db.record_problem(waiting)
     if not db.is_waiting(waiting["id"]):
         return f"{problem}. It cannot be decided any more."
-    if problem and decision == "APPROVED":
+    if decision != "APPROVED":
+        return None
+    if problem:
         return f"{problem}. It cannot be approved, only rejected."
+    # Only now: the comparison above says that `submitted_by` is the name that sent it.
+    if is_own_call(request, waiting["submitted_by"]):
+        return f"this call was sent under the same name ({waiting['submitted_by']}). Somebody else has to approve it."
     return None
 
 
@@ -80,7 +89,7 @@ async def resolve_action(req: ResolveRequest, request: Request):
     with db.transaction():
         waiting = db.get_action(req.action_id)
         if waiting and waiting["status"] == "PENDING":
-            refusal = _refusal(waiting, req.decision)
+            refusal = _refusal(waiting, req.decision, request)
         if refusal:
             db.insert_audit_log(
                 refused,

@@ -16,6 +16,8 @@ export interface EscrowAction {
   hold_rule?: string | null
   // Set when the stored call is not the one in the audit log: somebody changed the database.
   problem?: string | null
+  // For a call that waits: it was sent with the key that asks, or with another one of the same name.
+  own_call?: boolean
   status: string
   rejection_reason: string | null
   submitted_by: string | null

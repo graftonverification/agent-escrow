@@ -158,12 +158,14 @@ def stack(tmp_path):
     s.stop()
 
 
-def _call_in_background(stack: Stack, name: str, args: dict, rid: int = 2) -> tuple[threading.Thread, dict]:
+def _call_in_background(
+    stack: Stack, name: str, args: dict, rid: int = 2, key: str = "k-agent"
+) -> tuple[threading.Thread, dict]:
     box: dict = {}
 
     def run():
         try:
-            box["resp"] = stack.rpc("tools/call", {"name": name, "arguments": args}, rid=rid)
+            box["resp"] = stack.rpc("tools/call", {"name": name, "arguments": args}, rid=rid, key=key)
         except httpx.HTTPError as exc:  # e.g. the proxy restarting mid-hold
             box["error"] = exc
 
@@ -231,6 +233,17 @@ def test_held_call_approved_runs_upstream_with_upstream_token(stack):
 
     row = stack.api("GET", "/api/history?limit=1", "k-viewer").json()[0]
     assert (row["status"], row["resolved_by"], row["execution_status"]) == ("APPROVED", "alice", "SUCCEEDED")
+
+
+def test_an_admin_cannot_approve_the_call_it_sent(stack):
+    t, box = _call_in_background(stack, "delete_user", {"id": 8, "reason": "e2e"}, key="k-admin")
+    decision = {"action_id": stack.wait_pending()[0]["id"], "decision": "APPROVED"}
+    own = stack.api("POST", "/api/resolve", "k-admin", json=decision)
+    assert own.status_code == 409 and "Somebody else has to approve it" in own.json()["detail"]
+    assert len(stack.wait_pending()) == 1
+    assert stack.api("POST", "/api/resolve", "k-approver", json=decision).status_code == 200
+    t.join(15)
+    assert "fake upstream ran delete_user" in box["resp"].json()["result"]["content"][0]["text"]
 
 
 def test_held_call_rejected_never_reaches_upstream(stack):
