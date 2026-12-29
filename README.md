@@ -78,7 +78,7 @@ Blank means the default. The proxy refuses to start, and says why, when a settin
 |---|---|
 | `ESCROW_MODE` | `production` (default) or `dev` |
 | `ESCROW_KEYS` | `label:role:key` triples separated by `\|`. Roles: `agent`, `viewer`, `approver`, `admin`. The label is the name in the record, so give every agent and every person their own: two entries with the same label count as one (that is how a key is changed without a gap), and two agents that share one can read each other's results. `system` and `unknown` are taken: in the record they mean that no reviewer decided. A key under 16 characters is reported at the start (`auth.short_key`) |
-| `ESCROW_API_KEY` | Legacy single key, treated as `admin` |
+| `ESCROW_API_KEY` | Legacy single key, treated as `admin` with the label `legacy-admin`. A call sent with it needs another key to be approved: see [Roles](#roles) |
 | `MCP_UPSTREAM_URL` | Streamable HTTP endpoint of the real MCP server: a whole address with `https://` (or `http://`) |
 | `MCP_UPSTREAM_TOKEN` | Sent upstream as `Authorization: Bearer …` (the agent's escrow key is never forwarded) |
 | `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30). Set it above your slowest tool: a call that is sent and gets no answer in this time is recorded as **outcome unknown**, because it may still have run. See [Upstream errors and unknown outcomes](#upstream-errors-and-unknown-outcomes) |
@@ -107,7 +107,13 @@ Blank means the default. The proxy refuses to start, and says why, when a settin
 | agent | ✓ | | | |
 | viewer | | ✓ | | |
 | approver | | ✓ | ✓ | |
-| admin | ✓ | ✓ | ✓ | ✓ |
+| admin | ✓ | ✓ | ✓, but it cannot approve its own calls | ✓ |
+
+**Nobody approves their own call.** An `admin` key can send calls and approve calls, but never the same one. What counts is the label, because it is the name in the record: a call cannot be approved with the key that sent it, nor with another key that has the same label. The answer is HTTP 409, and `action.approval_refused` goes to the audit log. The sender can still reject the call.
+
+- When only one name sends and approves, every held call times out. Production mode warns about it at the start (`auth.no_other_approver`).
+- The proxy cannot see that two labels belong to the same person.
+- In dev mode without keys everybody has the same name, so there everybody may approve everything.
 
 Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. A request with a wrong key gets HTTP 403 and leaves a line in the log (`auth.refused`, with the caller's address and never the key). `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
 
@@ -223,8 +229,8 @@ Commented examples in the file cover auto-approving read-only SQL, sensitive tab
 |---|---|---|---|
 | `POST` | `/mcp` | agent | JSON-RPC 2.0 entry point for agents |
 | `DELETE` | `/mcp` | agent | End the MCP session named in `Mcp-Session-Id`. Forwarded upstream and audited (`session.ended` / `session.end_failed`) |
-| `GET` | `/api/pending` | viewer | Actions waiting for review |
-| `POST` | `/api/resolve` | approver | Approve or reject: `{"action_id", "decision": "APPROVED"\|"REJECTED", "rejection_reason"}` |
+| `GET` | `/api/pending` | viewer | Actions waiting for review. `own_call`: it was sent under the label of the key that asks |
+| `POST` | `/api/resolve` | approver | Approve or reject: `{"action_id", "decision": "APPROVED"\|"REJECTED", "rejection_reason"}`. HTTP 409, with the reason: the call was [changed](#if-someone-changes-a-stored-call), or it is [your own](#roles) |
 | `GET` | `/api/history?limit=20` | viewer | Resolved actions, with execution outcome (`execution_status`: `SUCCEEDED`, `FAILED` or `UNKNOWN`) |
 | `GET` | `/api/events` | viewer | Server-Sent Events: `action_added`, `action_resolved` |
 | `GET` | `/api/audit` | viewer | Audit log (filter by `action_id`, `event_type`) |
@@ -453,7 +459,7 @@ What it does and does not do:
 
 ## Reviewer dashboard
 
-A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`). It shows them exactly as they are sent: long numbers are not rounded, and a character that a page would hide, or that turns the text after it around, is written out (`\u202e`). A red note marks a call that was changed in the database since it was held; that one cannot be approved.
+A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`). It shows them exactly as they are sent: long numbers are not rounded, and a character that a page would hide, or that turns the text after it around, is written out (`\u202e`). A red note marks a call that was changed in the database since it was held; that one cannot be approved. An amber note marks a call that was sent under your own name: you can reject it, and [somebody else](#roles) has to approve it.
 
 | Key | Action |
 |-----|--------|

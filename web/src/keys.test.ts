@@ -33,6 +33,8 @@ test('J does not approve a call whose button is off', () => {
   assert.equal(canApprove({ shown: { arguments: '{}' }, problem: null }), true)
   assert.equal(canApprove({ shown: { arguments: '{}' }, problem: 'the call was changed after it was held' }), false)
   assert.equal(canApprove({}), false)   // an older proxy does not say what would be sent
+  assert.equal(canApprove({ shown: { arguments: '{}' }, own_call: false }), true)
+  assert.equal(canApprove({ shown: { arguments: '{}' }, own_call: true }), false)   // nobody approves their own
   const marked = [{ id: 'act_1' }, { id: 'act_2', blocked: true }]
   assert.equal(commandFor(press('j'), marked, 'act_2'), null)
   assert.deepEqual(commandFor(press('k'), marked, 'act_2'), { kind: 'reject', id: 'act_2' })

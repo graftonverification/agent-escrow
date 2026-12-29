@@ -60,6 +60,19 @@ test('no text from an agent or from the database becomes part of the page or of 
   assert.equal((await everythingIs(hostile)).replaceAll(escaped, 'VALUE'), harmless)
 })
 
+test('Approve is off for a call that was sent under your own name, and the page says why', async () => {
+  const card = (own_call: boolean) => drawn({
+    '/api/pending': JSON.stringify([{ ...callWith('x'), problem: null, own_call }]),
+    '/api/history': '[]',
+    '/api/agent-identity': '{"mode": "off", "keys": [], "failures": []}',
+  })
+  for (const own of [true, false]) {
+    const page = await card(own)
+    assert.equal(/<button onclick="approve\(idOf\(this\)\)" (disabled)?/.exec(page)![1] === 'disabled', own)
+    assert.equal(page.includes('sent under your own name'), own)
+  }
+})
+
 test('the numbers are the ones the server wrote, not the ones JavaScript reads', async () => {
   const call = JSON.stringify({ ...callWith('x'), shown: { ...callWith('x').shown, arguments: '{"to": 90071992547409931}' } })
   const page = await drawn({

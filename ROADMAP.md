@@ -119,7 +119,7 @@ Agreed with the owner: build these in this order. Items #7/#8, #6 and #10 from t
 
 ### Security differentiators
 6. [ ] **Tool-definition pinning.** Record each tool's name, description and schema the first time it's seen; if it changes later, hold calls to it and alert (protects against tool poisoning / "rug pulls").
-7. [ ] **Two-person approval for CRITICAL** and no approving your own agent's actions (separation of duties).
+7. [ ] **Two-person approval for CRITICAL.** The other half of the separation of duties is done: nobody approves a call that was sent under their own name. Still open there: the proxy cannot see that an agent and a reviewer with different labels belong to the same person.
 8. [ ] **Kill switch.** Pause one agent or all agents at once; calls made while paused are held or refused.
 9. [ ] **Hide secrets in stored arguments.** Mask tokens, passwords and keys in the database, dashboard, Slack and exports.
 10. [ ] **Keys managed in the database.** Hashed keys with an admin API/page; rotate and revoke without a restart (restarts reject pending actions today).
@@ -153,7 +153,7 @@ Agreed with the owner: build these in this order. Items #7/#8, #6 and #10 from t
 | 9 | PostgreSQL | Not started | |
 | 10 | Agent SDK | Not started | |
 | 11 | Audit trail | Mostly done | Hash chain, verify, CSV/JSONL export and signed checkpoints done; no PDF, no automatic retention, nothing schedules checkpoints |
-| 12 | RBAC | Partial | Roles done; no teams, no user management, admin ≈ approver |
+| 12 | RBAC | Partial | Roles done, and nobody approves their own call; no teams, no user management, admin ≈ approver |
 | 13 | Observability | Done | Metrics, histogram, JSON logs, Grafana |
 | 14 | TLS | Partial | Via optional Caddy profile or your own load balancer |
 | 15 | LLM risk scoring | Not started | |

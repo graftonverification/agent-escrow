@@ -17,9 +17,10 @@ export interface Waiting {
 }
 
 // For the Approve button and the key alike.  Without `shown` the page does not know what would be
-// sent (the proxy is older than the page); with a problem it cannot be relied on.
-export function canApprove(call: { problem?: string | null; shown?: unknown }): boolean {
-  return !call.problem && Boolean(call.shown)
+// sent (the proxy is older than the page); with a problem it cannot be relied on; and nobody
+// approves a call that was sent under their own name.
+export function canApprove(call: { problem?: string | null; own_call?: boolean; shown?: unknown }): boolean {
+  return !call.problem && !call.own_call && Boolean(call.shown)
 }
 
 export type Command =

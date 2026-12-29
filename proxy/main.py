@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 
 from . import agent_identity, db, logs, mirrored_headers, safe_json, settings
-from .auth import EXAMPLE_KEY, SHORT_KEY, api_key_middleware, require_agent, short_keys
+from .auth import EXAMPLE_KEY, SHORT_KEY, api_key_middleware, no_other_approver, require_agent, short_keys
 from .config import load_policy, policy_source
 from .events import broadcast
 from .forwarder import end_session, forward_full
@@ -125,6 +125,13 @@ def _warn_about_weak_settings() -> None:
         log.warning("audit.weak_key", extra={"why": "ESCROW_AUDIT_KEY can be guessed, and is then as good as none"})
     if short := short_keys():
         log.warning("auth.short_key", extra={"which": short, "why": "an API key this short can be guessed"})
+    if no_other_approver():
+        log.warning(
+            "auth.no_other_approver",
+            extra={
+                "why": "one name sends and approves, and nobody approves their own call: every held call will time out"
+            },
+        )
     if settings.agent_signature_mode() != "off" and not settings.public_authority():
         log.warning(
             "agent.signature_any_host",

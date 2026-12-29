@@ -13,6 +13,8 @@ from .logs import log
 
 _PUBLIC_PREFIXES = ("/ui", "/health", "/docs", "/openapi.json", "/redoc")
 _VALID_ROLES = ("agent", "viewer", "approver", "admin")
+_SENDING_ROLES = ("agent", "admin")
+_APPROVING_ROLES = ("approver", "admin")
 
 # Only an agent with a label like this can have a signing key (see agent_identity.register).
 SIGNING_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
@@ -100,6 +102,15 @@ def short_keys() -> list[str]:
     return short
 
 
+def no_other_approver() -> bool:
+    """True when the only name that sends calls is the only one that approves: every held call
+    would time out, because nobody approves their own."""
+    keys = load_keys().values()
+    senders = {key.label for key in keys if key.role in _SENDING_ROLES}
+    approvers = {key.label for key in keys if key.role in _APPROVING_ROLES}
+    return len(approvers) == 1 and senders == approvers
+
+
 def _lookup(keys: dict[str, _KeyInfo], token: str) -> _KeyInfo | None:
     """Constant-time comparison against every configured key."""
     found: _KeyInfo | None = None
@@ -183,6 +194,13 @@ def _role(request: Request) -> str:
     return getattr(request.state, "role", "public")
 
 
+def is_own_call(request: Request, submitted_by: str | None) -> bool:
+    """True when the call was sent with this key, or with another one that has the same label:
+    the label is the name in the record.  Without keys (dev mode) everybody has the same name,
+    and nobody could approve anything."""
+    return submitted_by == request.state.key_label and bool(load_keys())
+
+
 def require_viewer(request: Request) -> None:
     """viewer, approver, or admin."""
     if _role(request) not in ("viewer", "approver", "admin"):
@@ -191,7 +209,7 @@ def require_viewer(request: Request) -> None:
 
 def require_approver(request: Request) -> None:
     """approver or admin."""
-    if _role(request) not in ("approver", "admin"):
+    if _role(request) not in _APPROVING_ROLES:
         raise HTTPException(status_code=403, detail="approver role or higher required")
 
 
@@ -203,5 +221,5 @@ def require_admin(request: Request) -> None:
 def require_agent(request: Request) -> None:
     """agent or admin.  Human reviewer roles are intentionally excluded so a
     compromised reviewer key cannot trigger tool calls."""
-    if _role(request) not in ("agent", "admin"):
+    if _role(request) not in _SENDING_ROLES:
         raise HTTPException(status_code=403, detail="agent or admin role required")
