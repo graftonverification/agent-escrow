@@ -502,6 +502,11 @@ agent-escrow/
 └── test_*.py
 ```
 
+## Reporting a security problem
+
+Found a way around an approval, or another security problem? Please tell us by email before you tell
+others: [SECURITY.md](SECURITY.md).
+
 ## License
 
 Apache License 2.0. See [LICENSE](LICENSE).
