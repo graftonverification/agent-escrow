@@ -3,7 +3,10 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import re
+import sqlite3
 import uuid
+from collections.abc import Callable
 from typing import Any
 
 from . import db, mirrored_headers, settings
@@ -126,41 +129,68 @@ async def _send_and_record(
     if outcome is not None:
         outcome["http_status"] = result.status_code
 
-    detail: dict[str, Any] = {"tool_name": tool_name}
-    if not succeeded:
-        detail["error"] = body.get("error")
-    if delivery["agent_gone"]:
-        # The tool ran, but the agent that asked was no longer there to get the result.
-        detail["result_delivered"] = False
-    if action_id:
-        db.record_execution(action_id, status, body, event=event, actor=actor, ip_address=ip_address, detail=detail)
-    else:
-        db.insert_audit_log(event, actor=actor, ip_address=ip_address, detail=detail)
+    def store() -> None:
+        detail: dict[str, Any] = {"tool_name": tool_name}
+        if not succeeded:
+            detail["error"] = body.get("error")
+        if delivery["agent_gone"]:
+            # The tool ran, but the agent that asked was no longer there to get the result.
+            detail["result_delivered"] = False
+        if action_id:
+            db.record_execution(action_id, status, body, event=event, actor=actor, ip_address=ip_address, detail=detail)
+        else:
+            db.insert_audit_log(event, actor=actor, ip_address=ip_address, detail=detail)
+
+    await _keep_trying(store)
     log.info(event, extra={"action_id": action_id, "tool_name": tool_name})
     return _without_escrow_meta(body)
 
 
+# The longest pause before something that could not be stored is tried again.
+_STORE_AGAIN_SECONDS = 1.0
+
+
+async def _keep_trying(store: Callable[[], Any]) -> Any:
+    """Store something that must not get lost, also if the database cannot be written right now.
+
+    Another program can hold it (a backup, somebody's open transaction), or the disk is full.
+    Nobody can ask a tool for its answer a second time.  An attempt does not wait for the
+    database: many calls can end while it is held, and everything else in the proxy goes on.
+    """
+    pause, in_the_log = min(0.05, _STORE_AGAIN_SECONDS), False
+    while True:
+        try:
+            with db.no_waiting():
+                return store()
+        except sqlite3.OperationalError:
+            if pause == _STORE_AGAIN_SECONDS and not in_the_log:
+                log.exception("action.not_stored_yet")
+                in_the_log = True
+        await asyncio.sleep(pause)
+        pause = min(2 * pause, _STORE_AGAIN_SECONDS)
+
+
 def _record_interrupted(
     action_id: str | None, tool_name: str, actor: str | None = None, ip_address: str | None = None
-) -> None:
+) -> bool:
+    """Returns False if the log already says how the call ended."""
     event = "action.execution_interrupted"
     detail = {"tool_name": tool_name, "outcome": "unknown"}
     if action_id:
         stored = {"error": _INTERRUPTED_TEXT, "interrupted": True}
-        db.record_execution(
+        if not db.record_execution(
             action_id, EXECUTION_UNKNOWN, stored, event=event, actor=actor, ip_address=ip_address, detail=detail
-        )
+        ):
+            return False
     else:
         db.insert_audit_log(event, actor=actor, ip_address=ip_address, detail=detail)
     log.warning("action.execution_interrupted", extra={"action_id": action_id, "tool_name": tool_name})
+    return True
 
 
 def close_unfinished() -> int:
     """At start: approved calls that a killed proxy left without an outcome.  They may have run."""
-    unfinished = db.approved_without_outcome()
-    for row in unfinished:
-        _record_interrupted(row["id"], row["tool_name"])
-    return len(unfinished)
+    return sum(_record_interrupted(row["id"], row["tool_name"]) for row in db.approved_without_outcome())
 
 
 def _without_escrow_meta(body: dict) -> dict:
@@ -231,8 +261,8 @@ def _held_result(rpc_id: Any, action_id: str, tool_name: str, risk_level: str) -
     }
 
 
-# `inputResponses` and `requestState` are chosen by the agent and bounded only by
-# the request body limit (`settings.max_body_bytes`), so storing them verbatim lets
+# The input outside `arguments` is chosen by the agent and bounded only by
+# the request body limit (`settings.max_body_bytes`), so storing it verbatim lets
 # one call write megabytes into the action row *and* into the hash-chained audit
 # log, which is never deleted.  Over this many bytes of canonical JSON only a
 # bounded summary is kept.  4 KiB is far more than a real multi-round answer
@@ -271,14 +301,25 @@ def _bounded(value: Any) -> Any:
     return summary
 
 
-def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
+def _only_names_the_call(name: Any) -> bool:
+    """An id or a progress token as clients make them: a number, or a short text."""
+    return name is None or (isinstance(name, int | float | str) and len(str(name)) <= 64)
+
+
+_PROTOCOL_VERSION = re.compile(r"[0-9A-Za-z.-]{1,32}")
+
+
+def _extra_inputs(payload: dict, forward_headers: dict | None) -> dict:
     """Everything besides `arguments` that would reach the upstream tool.
 
     MCP 2026-07-28 sends the rest of a tool's input on a *later* request as
     `params.inputResponses` and `params.requestState` (multi-round tool
     requests), and an `x-mcp-header` argument also travels as an `Mcp-Param-*`
-    header.  A reviewer approves one exact call, so all of that is recorded with
-    the action, not only `arguments`.
+    header.  A client can also put anything into `params._meta`, next to `arguments`
+    (`other_params`), or next to `params` (`outside_params`), and a tool can read it there.
+    A reviewer approves one exact call, so all of that is recorded with
+    the action, not only `arguments`.  Left out is what names the call or its connection: its id
+    and its progress token, the session and the protocol version, as long as they look like one.
 
     Only the *names* of the param headers are recorded.  Their values are not
     validated against the body and cannot be (`mirrored_headers`: the token is an
@@ -287,14 +328,34 @@ def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
     that the call came from a 2026-era client and which annotated arguments it
     carried.
 
-    A large `inputResponses` or `requestState` is recorded as a bounded summary
-    (see `_bounded`); the call is still held, and the full value still goes
-    upstream if a human approves it.
+    A large value is recorded as a bounded summary (see `_bounded`); the full value still
+    goes upstream if a human approves the call.
     """
+    params = payload.get("params") or {}
     extra: dict[str, Any] = {}
     for field in ("inputResponses", "requestState"):
         if field in params:
             extra[field] = _bounded(params[field])
+    more = {
+        "other_params": (params, {"name", "arguments", "inputResponses", "requestState", "_meta"}),
+        "outside_params": (
+            payload,
+            {"method", "params"}
+            | ({"id"} if _only_names_the_call(payload.get("id")) else set())
+            | ({"jsonrpc"} if payload.get("jsonrpc") == "2.0" else set()),
+        ),
+    }
+    for field, (members, known) in more.items():
+        if unknown := {name: value for name, value in members.items() if name not in known}:
+            extra[field] = _bounded(unknown)
+    version = _session_headers(forward_headers).get("mcp-protocol-version", "")
+    if version and not _PROTOCOL_VERSION.fullmatch(version):
+        extra["protocol_version"] = _bounded(version)
+    meta = params.get("_meta")
+    if isinstance(meta, dict) and _only_names_the_call(meta.get("progressToken")):
+        meta = {name: value for name, value in meta.items() if name != "progressToken"}
+    if meta:
+        extra["_meta"] = _bounded(meta)
     param_headers = sorted(
         name
         for name in mirrored_headers.mirrored_names((forward_headers or {}).items())
@@ -308,6 +369,25 @@ def _extra_inputs(params: dict, forward_headers: dict | None) -> dict:
 def _session_headers(forward_headers: dict | None) -> dict:
     lower = {k.lower(): v for k, v in (forward_headers or {}).items()}
     return {k: lower[k] for k in ("mcp-session-id", "mcp-protocol-version") if k in lower}
+
+
+# Extra input that does not hold a call by itself.  Common clients put marks of their own into
+# `_meta` on every call, and a header only repeats an argument.  Both are recorded and shown.
+_NOT_A_REASON_TO_HOLD = {"_meta", "mirrored_param_headers"}
+
+
+def classify_call(payload: dict, forward_headers: dict | None) -> tuple[dict, dict]:
+    """What happens to a tools/call, and the input it carries outside `arguments`.
+
+    Fail closed: the classifier only reads `arguments`.  A call that carries input it has never
+    seen is held for a human instead of being auto-approved.  See ROADMAP.md, "Protocol 2026-07-28".
+    """
+    params = payload.get("params") or {}
+    classification = classify_tool_call(params.get("name") or "unknown_tool", params.get("arguments") or {})
+    extra_inputs = _extra_inputs(payload, forward_headers)
+    if classification["action"] == "AUTO_APPROVE" and extra_inputs.keys() - _NOT_A_REASON_TO_HOLD:
+        classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
+    return classification, extra_inputs
 
 
 async def process_mcp_call(
@@ -337,16 +417,7 @@ async def process_mcp_call(
     reason = tool_args.get("reason") if isinstance(tool_args.get("reason"), str) else None
     reason = reason or "No justification provided by agent."
 
-    classification = classify_tool_call(tool_name, tool_args)
-    extra_inputs = _extra_inputs(params, forward_headers)
-    # Fail closed: the classifier only reads `arguments`.  A call that carries
-    # input it has never seen (`inputResponses` / `requestState`) is held for a
-    # human instead of being auto-approved.  See ROADMAP.md, "Protocol 2026-07-28".
-    if classification["action"] == "AUTO_APPROVE" and (
-        "inputResponses" in extra_inputs or "requestState" in extra_inputs
-    ):
-        classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
-
+    classification, extra_inputs = classify_call(payload, forward_headers)
     if classification["action"] == "AUTO_APPROVE":
         matched_rule = {"rule": classification["rule"]} if "rule" in classification else {}
         extra_detail = {"extra_inputs": extra_inputs} if extra_inputs else {}
@@ -411,7 +482,7 @@ async def process_mcp_call(
         try:
             await asyncio.wait_for(event.wait(), timeout=timeout)
         except TimeoutError:
-            if _expire(action_id, tool_name, timeout):
+            if await _keep_trying(lambda: _expire(action_id, tool_name, timeout)):
                 return _not_run(
                     rpc_id,
                     action_id,
@@ -422,27 +493,19 @@ async def process_mcp_call(
             # A reviewer resolved it at the last moment; fall through and honour that.
     except asyncio.CancelledError:
         # Agent disconnected / server shutting down: don't leave it approvable.
-        if db.update_action_status(
-            action_id,
-            "REJECTED",
-            DISCONNECTED_REASON,
-            resolved_by="system",
-            event="action.cancelled",
-            actor=submitted_by,
-            ip_address=ip_address,
-            detail={"tool_name": tool_name, "why": "agent_disconnected"},
-        ):
-            broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
-            _tell_it_was_withdrawn(action_id, tool_name)
-            log.info("action.cancelled", extra={"action_id": action_id, "tool_name": tool_name})
-        elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
-            # A reviewer approved in the same instant the agent left.  The approval stands
-            # in the database, but the call is not sent with nobody waiting for it.  Say so,
-            # or the record could not be told from a call that ran and left no trace.
-            _record_not_sent(action_id, tool_name, NOT_SENT_REASON, "agent_gone_at_approval", submitted_by, ip_address)
+        def store() -> None:
+            _agent_left(action_id, tool_name, submitted_by, ip_address)
+
+        try:
+            with db.no_waiting():
+                store()
+        except sqlite3.OperationalError:
+            schedule(_keep_trying(store))
         raise
     finally:
-        EXECUTION_WAITERS.pop(action_id, None)
+        # Whatever ended the wait: nobody is there any more who would send the call.
+        if EXECUTION_WAITERS.pop(action_id, None):
+            db.stop_waiting(action_id)
 
     # The database is the source of truth for the decision.
     row = db.get_action(action_id) or {}
@@ -484,6 +547,29 @@ def _not_run(rpc_id: Any, action_id: str, error_message: str, text: str, reason:
             "isError": True,
         },
     }
+
+
+def _agent_left(action_id: str, tool_name: str, actor: str | None, ip_address: str | None) -> None:
+    """The agent hung up while its call was on hold: withdraw it."""
+    if db.update_action_status(
+        action_id,
+        "REJECTED",
+        DISCONNECTED_REASON,
+        resolved_by="system",
+        event="action.cancelled",
+        actor=actor,
+        ip_address=ip_address,
+        detail={"tool_name": tool_name, "why": "agent_disconnected"},
+        on_hold=False,
+    ):
+        broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
+        _tell_it_was_withdrawn(action_id, tool_name)
+        log.info("action.cancelled", extra={"action_id": action_id, "tool_name": tool_name})
+    elif (db.get_action(action_id) or {}).get("status") == "APPROVED":
+        # A reviewer approved in the same instant the agent left.  The approval stands
+        # in the database, but the call is not sent with nobody waiting for it.  Say so,
+        # or the record could not be told from a call that ran and left no trace.
+        _record_not_sent(action_id, tool_name, NOT_SENT_REASON, "agent_gone_at_approval", actor, ip_address)
 
 
 def _record_not_sent(
@@ -592,6 +678,17 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
     if not row or (caller_role != "admin" and row.get("submitted_by") != caller):
         return _rpc_error(rpc_id, f"Unknown action_id: {action_id}", code=-32602)
 
+    # Not "it did not run" or "running now" because somebody changed the row.  The answer to an
+    # approved call with an unknown outcome promises nothing, so there is nothing to compare.
+    promises_nothing = row["status"] == "APPROVED" and row["execution_status"] == EXECUTION_UNKNOWN
+    problem = None if promises_nothing else db.result_problem(row)
+    if problem:
+        return reply(
+            {"status": "UNKNOWN", "action_id": action_id},
+            f"UNKNOWN: the record of this call cannot be relied on ({problem}), so the action may have run. "
+            "Do not retry it, and do not ask again: a person has to look into it.",
+            is_error=True,
+        )
     status = row["status"]
     if status == "PENDING":
         return reply(

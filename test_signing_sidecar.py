@@ -1,5 +1,7 @@
 """The local signer: any MCP client gets agent signatures by pointing at it."""
 
+import asyncio
+
 import httpx
 import pytest
 import pytest_asyncio
@@ -123,6 +125,75 @@ async def test_the_local_token_keeps_other_programs_out(escrow, env):
         assert (await agent.post("/mcp", json=PING, headers={"Authorization": "Bearer wrong"})).status_code == 401
         ok = await agent.post("/mcp", json=PING, headers={"Authorization": "Bearer only-my-agent"})
     assert ok.status_code == 200 and "result" in ok.json()
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        {"Origin": "https://evil.example", "Content-Type": "text/plain"},  # sent without asking first (no preflight)
+        {"Origin": "null"},
+        {"Origin": "http://127.0.0.1:4010"},
+        {"Host": "evil.example:4010"},  # a page whose own name was pointed at this machine
+        {"Host": "[::1"},
+    ],
+)
+async def test_a_web_page_cannot_use_the_signer(env, headers):
+    """Regression: any page open in a browser on the machine could have its call signed."""
+    seen = []
+    async with _agent(env, httpx.MockTransport(lambda r: seen.append(r) or httpx.Response(200))) as agent:
+        r = await agent.post("/mcp", json=PING, headers=headers)
+    assert r.status_code == 403 and "not for web pages" in r.json()["error"]["message"]
+    assert not seen
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1:4010", "localhost:4010", "LOCALHOST", "[::1]:4010"])
+async def test_a_program_on_this_machine_can(env, host):
+    async with _agent(env, httpx.MockTransport(lambda r: httpx.Response(200, json={}))) as agent:
+        assert (await agent.post("/mcp", json=PING, headers={"Host": host})).status_code == 200
+
+
+async def test_an_agent_that_hangs_up_takes_its_call_with_it(env):
+    """Regression: the forwarded request stayed open, so the call stayed on hold and could still
+    be approved and run. The signer written in Go already did this."""
+    arrived, given_up = asyncio.Event(), asyncio.Event()
+
+    async def proxy(request: httpx.Request) -> httpx.Response:
+        arrived.set()
+        try:
+            await asyncio.sleep(30)  # waiting for a reviewer
+        except asyncio.CancelledError:
+            given_up.set()
+            raise
+        return httpx.Response(200)
+
+    messages = [{"type": "http.request", "body": b"{}", "more_body": False}]
+
+    async def receive() -> dict:
+        if messages:
+            return messages.pop()
+        await arrived.wait()
+        return {"type": "http.disconnect"}
+
+    async def send(message) -> None:
+        pass
+
+    app = signer.build_app(signer.load_config(env), transport=httpx.MockTransport(proxy))
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/mcp",
+        "raw_path": b"/mcp",
+        "query_string": b"",
+        "root_path": "",
+        "headers": [(b"host", b"127.0.0.1:4010")],
+        "client": ("127.0.0.1", 50000),
+        "server": ("127.0.0.1", 4010),
+    }
+    await asyncio.wait_for(app(scope, receive, send), timeout=5)
+    assert given_up.is_set()
 
 
 async def test_health_shows_no_secret(env):

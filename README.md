@@ -72,12 +72,14 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 
 ## Configuration
 
+Blank means the default. The proxy refuses to start, and says why, when a setting has a value it cannot use, when an entry in `ESCROW_KEYS` is mistyped, and in production with the example keys. `ESCROW_MAX_BODY_BYTES` is the one exception.
+
 | Variable | Purpose |
 |---|---|
 | `ESCROW_MODE` | `production` (default) or `dev` |
-| `ESCROW_KEYS` | `label:role:key` triples separated by `\|`. Roles: `agent`, `viewer`, `approver`, `admin` |
+| `ESCROW_KEYS` | `label:role:key` triples separated by `\|`. Roles: `agent`, `viewer`, `approver`, `admin`. The label is the name in the record, so give every agent and every person their own: two entries with the same label count as one (that is how a key is changed without a gap), and two agents that share one can read each other's results. `system` and `unknown` are taken: in the record they mean that no reviewer decided. A key under 16 characters is reported at the start (`auth.short_key`) |
 | `ESCROW_API_KEY` | Legacy single key, treated as `admin` |
-| `MCP_UPSTREAM_URL` | Streamable HTTP endpoint of the real MCP server |
+| `MCP_UPSTREAM_URL` | Streamable HTTP endpoint of the real MCP server: a whole address with `https://` (or `http://`) |
 | `MCP_UPSTREAM_TOKEN` | Sent upstream as `Authorization: Bearer …` (the agent's escrow key is never forwarded) |
 | `MCP_UPSTREAM_TIMEOUT` | Seconds to wait for the upstream (default 30). Set it above your slowest tool: a call that is sent and gets no answer in this time is recorded as **outcome unknown**, because it may still have run. See [Upstream errors and unknown outcomes](#upstream-errors-and-unknown-outcomes) |
 | `ESCROW_HOLD_TIMEOUT` | Seconds an action waits for review before auto-rejection (default 300) |
@@ -87,12 +89,14 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_MAX_BODY_BYTES` | Largest request body an agent may POST (default `4194304`, 4 MiB — the official MCP SDK's own limit). A bigger body is refused with HTTP **413** before it is parsed or stored, and audited as `rpc.too_large`. A value under 1024, or one that is not a number, falls back to the default. See [Limits on what an agent can send](#limits-on-what-an-agent-can-send) |
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
 | `ESCROW_POLICY_PATH` | Path to your own policy file. It **replaces** the shipped `proxy/policies.yaml` completely, so start from a copy of that file. Blank: the shipped file. If the named file is missing, unreadable, not a regular file or has any mistake in it, the proxy refuses to start; it never falls back to the shipped file. The path and SHA-256 of the file in use are written to the audit log at startup (`server.started`) |
-| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
-| `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access changing a call and rebuilding the log to match, but the log can then only be checked by someone who holds the secret. Do not change it for a database in use. Without it, production mode logs the warning `audit.no_key` |
+| `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do, and calls that an argument `allow` rule in your policy file matches; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
+| `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access changing a call and rebuilding the log to match, but the log can then only be checked by someone who holds the secret. Do not change it for a database in use. Without it, production mode logs the warning `audit.no_key`; one that can be guessed (under 16 characters) logs `audit.weak_key`, and one that does not fit the newest entry of the log `audit.other_key` |
 | `ESCROW_AGENT_SIGNATURES` | `off` (default), `warn` or `required`: whether each agent must sign every request with its own key. See [Agent signatures](#agent-signatures) |
-| `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, if a proxy in front rewrites the `Host` header. Used when checking agent signatures |
+| `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, such as `escrow.example.com`, without `https://` or a path. Set it when agent signatures are on: the proxy then accepts only what was signed for this host, whatever the `Host` header says |
 | `ESCROW_AUDIT_SIGNING_KEY` | Path to an Ed25519 private key for signed audit checkpoints and approval receipts, which an outsider can check with the public key |
-| `ESCROW_LOG_LEVEL` | JSON log level (default `INFO`) |
+| `ESCROW_LOG_LEVEL` | How much is logged: `debug`, `info` (default), `warning`, `error` or `critical` |
+| `FORWARDED_ALLOW_IPS` | Address or network of the TLS proxy in front (default `127.0.0.1`). `X-Forwarded-For` is believed only from there; from anywhere else the audit log shows the address that connected. See [DEPLOY.md](DEPLOY.md) |
+| `ESCROW_HOST`, `ESCROW_PORT` | For `python -m proxy` only (default `127.0.0.1` and `4000`). Without API keys it refuses to listen to anything but this computer, because in dev mode everybody is then admin |
 | `DASHBOARD_URL`, `SLACK_WEBHOOK_URL`, `NOTIFICATION_WEBHOOK_URL`, `PAGERDUTY_ROUTING_KEY` | Notifications. A PagerDuty alert opened for a held call is closed when the call is decided, times out, is withdrawn by the agent or is lost in a restart |
 | `PAGERDUTY_EVENTS_URL` | Where PagerDuty events are sent (default `https://events.pagerduty.com/v2/enqueue`). Use `https://events.eu.pagerduty.com/v2/enqueue` for an account in the EU region, and a local address when you try the proxy out with a made-up key |
 
@@ -105,7 +109,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | approver | | ✓ | ✓ | |
 | admin | ✓ | ✓ | ✓ | ✓ |
 
-Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
+Send keys as `Authorization: Bearer <key>` or `X-Api-Key: <key>`. A request with a wrong key gets HTTP 403 and leaves a line in the log (`auth.refused`, with the caller's address and never the key). `?api_key=` is accepted only on `/api/events` (EventSource can't send headers). So that this key never reaches the logs, the proxy runs without uvicorn's access log (`--no-access-log`), and removes keys from URLs if the access log is turned on anyway.
 
 ## Risk classification
 
@@ -271,6 +275,7 @@ Many MCP clients give up on a request after about 60 seconds; a human review can
   | `escrow_get_result`, rejected or timed out | `isError: true`. `{"status": "REJECTED", "action_id": …, "reason": "…"}` in both places. |
   | `escrow_get_result`, approved and run | The tool's own result: `content` and `structuredContent` exactly as the upstream returned them. Escrow adds only `_meta["agentescrow/action"]`: `{"status": "APPROVED", "action_id": …, "execution": "SUCCEEDED", "approved_by": "…"}`. |
   | `escrow_get_result`, approved but the tool failed | `isError: true`. `{"status": "APPROVED", "action_id": …, "execution": "FAILED", "error": …}` in both places. |
+  | `escrow_get_result`, but the stored call does not say what the audit log says | `isError: true`. `{"status": "UNKNOWN", "action_id": …}` in both places: somebody changed the database, and the action may have run. See [If someone changes a stored call](#if-someone-changes-a-stored-call). |
   | `escrow_get_result` with an unknown id, or another agent's | JSON-RPC error `-32602`, `Unknown action_id`. |
 
   To tell whether an answer is final, read `_meta["agentescrow/action"]`: it is always escrow's (if the upstream sends that key itself, it is removed or replaced), while `structuredContent` belongs to the tool once the call has run. A result without it is the tool's own answer to a call that was not held. Escrow never adds fields to a tool's `structuredContent`.
@@ -315,7 +320,8 @@ The proxy always classifies risk from the **body**, so a header cannot fool it �
 - The one thing still refused is a `Mcp-Param-*` **value that cannot be forwarded verbatim** — one carrying CR, LF, NUL or another control character, or leading/trailing whitespace. Those are not a valid HTTP field value (a conformant client encodes them with the sentinel), and passing them on would be header splitting.
 - If you run a **header-routing intermediary in front of the proxy** — routing, rate-limiting or authorising by tenant on `Mcp-Param-*` — it must not trust those headers: nothing between the client and the upstream has checked them. Route on something you can verify, or terminate the routing decision at a component that holds the schema.
 - `Mcp-Param-*` headers are reviewer-visible only by name (`extra_inputs.mirrored_param_headers`). The authoritative copy of every argument is the body's `arguments`, which is what is stored and classified.
-- A call that brings input the classifier has not seen (`params.inputResponses` or `params.requestState`, from the new multi-round tool requests) is never auto-approved, and everything that would reach the tool besides `arguments` is recorded with the action (`extra_inputs`) and in the `action.created` audit entry, so an approval is an approval of what will actually run. Large values are recorded as a bounded summary — see below.
+- Everything that would reach the tool besides `arguments` is recorded with the action (`extra_inputs`), shown to the reviewer and written to the audit log, so an approval is an approval of what will actually run: `params.inputResponses` and `params.requestState` (from the new multi-round tool requests), `params._meta`, any other member of `params` (`other_params`) and any member next to `params` (`outside_params`). Left out is only what names the call or its connection: its id and its progress token (a number, or a text of up to 64 characters), the session id and the protocol version. An id, a token or a version that does not look like one is recorded as well. `Last-Event-ID` is not sent on. Large values are recorded as a bounded summary — see below.
+- The classifier reads only the tool's name and `arguments`, so a call with any of these is never auto-approved. The exception is `_meta`: common clients put marks of their own there on every call. It is recorded and shown, and does not hold a call by itself.
 
 Full 2026-07-28 support is **not** enabled: `server/discover` is still refused, so a modern client falls back to the 2025 `initialize` handshake, which works. See `ROADMAP.md` for the open questions that gates.
 
@@ -324,7 +330,7 @@ Full 2026-07-28 support is **not** enabled: `server/discover` is still refused, 
 An agent chooses its own request body, and two things the proxy keeps are written where they cannot be taken back: the action row a reviewer reads, and the hash-chained `audit_log`, whose rows are never deleted.
 
 - **Body size.** A POST (or DELETE) to `/mcp` larger than `ESCROW_MAX_BODY_BYTES` (default 4 MiB) is refused with HTTP **413** and audited as `rpc.too_large`. The body is cut off as it arrives — before the signature check, the JSON parse, the classifier, the queue and the audit detail — so an oversized call costs nothing but the bytes already in flight. A client that declares a too-large `Content-Length` is refused without sending a byte of it. Nothing in the refusal repeats the body.
-- **Bounded record of extra input.** `params.inputResponses` and `params.requestState` are agent-chosen and can fill the whole body. Up to 4 KiB of canonical JSON each is stored and audited verbatim; above that, what is kept is a fixed-size summary — `sha256` of the value's canonical JSON, its size in bytes, and its top-level keys (at most 50, truncated) or list length. The digest is of the whole value, so an approval still covers one exact input, and the **full value reaches the upstream unchanged** once a human approves it. The call is still held either way: the classifier never sees this input, so it is never auto-approved.
+- **Bounded record of extra input.** What an agent sends outside `arguments` (`params.requestState`, `params._meta` and so on) can fill the whole body. Up to 4 KiB of canonical JSON for each of them is stored and audited verbatim; above that, what is kept is a fixed-size summary — `sha256` of the value's canonical JSON, its size in bytes, and its top-level keys (at most 50, truncated) or list length. The digest is of the whole value, so an approval still covers one exact input, and the **full value reaches the upstream unchanged** once a human approves it.
 - **Still open:** any agent can push a call that would normally be auto-approved into the review queue just by attaching a `requestState`. That is fail-closed (nothing runs without a human), but it is an amplification lever against reviewers. A per-agent hold-rate limit is the remaining mitigation; see `ROADMAP.md`. The stored `rpc_payload` of a held call (needed to run it later in `async` mode) is still the whole body, now bounded by `ESCROW_MAX_BODY_BYTES`.
 
 ## Audit log
@@ -338,7 +344,7 @@ Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forw
  "changed_actions": [{"action_id": "act_…", "problem": "the call was changed after it was held"}]}
 ```
 
-- `first_bad_id`: the first entry that was changed, slipped in or is missing, also if it was the newest one.
+- `first_bad_id`: the first entry that was changed, slipped in or is missing, also if it was the newest one, or that has no hash.
 - `changed_actions`: stored calls that no longer say what the log says about them. See the next section.
 - `actions_not_covered`: calls held by an earlier version, which kept nothing to compare them with.
 
@@ -349,6 +355,7 @@ Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forw
 Held calls are kept in an ordinary database table. The audit entry written when a call is held (`action.created`) therefore has a fingerprint of everything stored with it: the tool, the arguments, the agent, the request that will be sent. The proxy compares the stored call, its decision and its outcome with the log before it relies on them:
 
 - **While it waits.** The dashboard marks a call that was changed. Approving it answers HTTP 409 and writes `action.approval_refused`; it can still be rejected.
+- **Once it is decided.** A call gets one decision and one outcome. If the database is changed so that a decided call waits again, nobody can decide it a second time, and it stays marked until the database says again what the log says. This holds also when its log entries are deleted, and for a call that was only ever written into the database: the proxy remembers which calls it holds, and a restart rejects those that wait. An agent that asks for such a result hears `UNKNOWN`, never "it did not run".
 - **Before it is sent.** An approved call is compared once more. If it was changed, or the log shows no approval, it is not sent (`action.not_sent`).
 - **Before a receipt is signed.** No receipt for a call or an approval that is not the one in the log (HTTP 409).
 
@@ -395,7 +402,9 @@ python -m proxy.agent_identity list
 python -m proxy.agent_identity revoke KEYID --reason "laptop lost"   # takes effect at once
 ```
 
-An admin can also register and revoke keys in the dashboard, under "Agent Signatures": paste the public key (the `.pub` file) and pick the agent. The private key never goes to the proxy; the dashboard stops it before it is sent and the proxy refuses it. Both changes are written to the audit log with the admin's key label. Viewers and approvers see the list but cannot change it.
+Run these commands with the proxy's own `ESCROW_AUDIT_KEY` set: they write to its audit log, and refuse to when the key does not fit.
+
+An admin can also register and revoke keys in the dashboard, under "Agent Signatures": paste the public key (the `.pub` file) and pick the agent. The private key never goes to the proxy; the dashboard stops it before it is sent and the proxy refuses it. Both changes are written to the audit log with the admin's key label. Viewers and approvers see the list but cannot change it. A revoked key cannot be registered again, whatever its file looks like; make a new pair. An agent that signs needs a label of letters, digits, dots, dashes and underscores, at most 64.
 
 The agent adds three headers to each `POST /mcp` (an HTTP Message Signature, RFC 9421, Ed25519). `proxy.agent_identity.sign_request(...)` builds them in Python; `scripts/demo_agent.py` uses it when `ESCROW_AGENT_SIGNING_KEY` (path to the private key) and `ESCROW_AGENT_KEYID` are set.
 
@@ -417,7 +426,7 @@ python -m proxy.signer                            # agent address: http://127.0.
 
 The same signer is also one program with nothing to install, for a machine with no Python (`signer/`, written in Go with its standard library only). Build it with `make signer`, or `cd signer && ./build-all.sh dist` for Linux, macOS and Windows; publishing a release attaches those files and a `SHA256SUMS` to check them against. Set the same variables and run `./escrow-signer`. Both signers behave the same, and the tests run the program against a real proxy that requires signatures.
 
-The signer adds the API key and a fresh signature to each request and passes the answer back as it arrives, including the progress stream of a held call. The agent needs no key and no code change. It listens on `127.0.0.1` only: whatever can reach that port can act as the agent, so on a shared machine set `SIGNER_LOCAL_TOKEN` and give the agent `Authorization: Bearer <that token>`. It refuses to send the API key over plain http to another machine.
+The signer adds the API key and a fresh signature to each request and passes the answer back as it arrives, including the progress stream of a held call. The agent needs no key and no code change. It listens on `127.0.0.1` only: whatever can reach that port can act as the agent, so on a shared machine set `SIGNER_LOCAL_TOKEN` and give the agent `Authorization: Bearer <that token>`. It refuses requests from web pages (with an `Origin` header, or for another host name), because any page open in a browser on that machine can reach the port. It refuses to send the API key over plain http to another machine.
 
 Refused, written to the audit log (`agent.signature_rejected`) and sent to Slack and the webhook:
 
@@ -436,14 +445,15 @@ What it does and does not do:
 - The API key is still required. A thief needs both the API key and the private key of the same agent.
 - It shows which agent sent a request and that it was not altered or replayed. It does **not** show the agent was not tricked: a manipulated agent signs a harmful request with its own valid key. Holding risky calls for a person covers that, and stays on in every mode.
 - A private key copied off the agent's machine works until you revoke it. Keep it where the agent's other secrets live, and one key per agent.
-- Clocks must agree to within a minute. Behind a proxy that rewrites `Host`, set `ESCROW_PUBLIC_AUTHORITY`.
+- Clocks must agree to within a minute.
+- Set `ESCROW_PUBLIC_AUTHORITY`. Without it the host is taken from the request itself: a request signed for another proxy that knows the same key is accepted here too, and a proxy in front that rewrites `Host` breaks every signature. The log says at the start when it is missing (`agent.signature_any_host`).
 - `warn` records `agent.signature_warning` and lets the call through. Use it to roll out, not to run.
 - The dashboard lists failed checks and registered keys under "Agent Signatures", and updates as they happen.
 - It is our own use of a public standard. No agent framework signs for you yet: use `sign_request` in Python, or the local signer for anything else.
 
 ## Reviewer dashboard
 
-A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`). A red note marks a call that was changed in the database since it was held; that one can only be rejected.
+A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`). It shows them exactly as they are sent: long numbers are not rounded, and a character that a page would hide, or that turns the text after it around, is written out (`\u202e`). A red note marks a call that was changed in the database since it was held; that one cannot be approved.
 
 | Key | Action |
 |-----|--------|

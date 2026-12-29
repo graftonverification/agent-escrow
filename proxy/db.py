@@ -25,6 +25,12 @@ _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
 _in_transaction = False  # guarded by _lock
 
+# The calls that wait for a decision, as this process knows them.  Somebody who can write to the
+# database can let a call that ran wait again, and delete every trace of it there; this they
+# cannot change.  It only ever refuses a decision.  A restart rejects what waits, so memory is enough.
+_waiting: set[str] = set()
+_decided: set[str] = set()  # in the transaction that is open; guarded by _lock
+
 # How much of an upstream answer the reviewer pages show.
 _MAX_RESULT_CHARS = 20_000
 
@@ -76,11 +82,29 @@ def transaction() -> Iterator[sqlite3.Connection]:
         try:
             yield conn
             conn.commit()
+            _waiting.difference_update(_decided)
         except BaseException:
             conn.rollback()
             raise
         finally:
+            _decided.clear()
             _in_transaction = False
+
+
+@contextmanager
+def no_waiting() -> Iterator[None]:
+    """Inside, a write fails at once when another program holds the database.
+
+    Usually it waits up to five seconds, and nothing else in the proxy runs meanwhile.
+    """
+    conn = get_conn()
+    with _lock:
+        usual = conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        conn.execute("PRAGMA busy_timeout = 0")
+        try:
+            yield
+        finally:
+            conn.execute(f"PRAGMA busy_timeout = {usual}")
 
 
 def ensure_db() -> None:
@@ -253,6 +277,18 @@ def insert_action(
         insert_audit_log(
             "action.created", action_id=action_id, actor=submitted_by, ip_address=ip_address, detail=detail
         )
+        _waiting.add(action_id)
+
+
+def is_waiting(action_id: str) -> bool:
+    """Whether this process holds the call and nobody has decided it, whatever the database says."""
+    return action_id in _waiting
+
+
+def stop_waiting(action_id: str) -> None:
+    """The request that waited for the decision is over: from now on nobody can approve it, also
+    if that could not be stored."""
+    _waiting.discard(action_id)
 
 
 def list_expired_async(older_than_seconds: float) -> list[dict[str, Any]]:
@@ -275,18 +311,26 @@ def update_action_status(
     actor: str | None = None,
     ip_address: str | None = None,
     detail: dict[str, Any] | None = None,
+    on_hold: bool = True,
 ) -> bool:
     """Decide an action, only if it is still PENDING.  Returns True if this call decided it.
 
     The decision and its audit entry are stored together or not at all, so no caller can
     act on a decision that is not in the log.  Without `event` it is a reviewer's decision:
     `action.approved` or `action.rejected`, made by `resolved_by`.
+
+    A call is decided once, and while this process holds it.  If the log has a decision, or the
+    process does not know the call, and it waits all the same, somebody put it back, and another
+    decision would make it look right again.  `on_hold=False` is for the end of a hold: the agent
+    has left, or the proxy was restarted.
     """
     if event is None:
         event = "action.approved" if status == "APPROVED" else "action.rejected"
         detail = {"rejection_reason": rejection_reason} if rejection_reason else None
     now = _utcnow()
     with transaction() as conn:
+        if _logged(action_id).status != "PENDING" or (on_hold and not is_waiting(action_id)):
+            return False
         cur = conn.execute(
             """
             UPDATE pending_actions
@@ -305,6 +349,7 @@ def update_action_status(
             detail=detail,
             created_at=now,
         )
+        _decided.add(action_id)
     return True
 
 
@@ -317,7 +362,7 @@ def record_execution(
     actor: str | None = None,
     ip_address: str | None = None,
     detail: dict[str, Any] | None = None,
-) -> None:
+) -> bool:
     """Store what happened when an approved action was sent upstream, with its audit entry.
 
     status is SUCCEEDED, FAILED or UNKNOWN: sent, and then either no usable answer came
@@ -325,9 +370,14 @@ def record_execution(
     The upstream response is stored as JSON.  In async mode the agent collects it from
     here, so it is kept whole; in wait mode the agent has already had it, and it is cut to
     keep the table small.
+
+    Like a decision, an outcome is stored once.  If the log has one, somebody cleared it here:
+    then nothing is stored, and this returns False.
     """
     text = json.dumps(result, default=str)
     with transaction() as conn:
+        if _logged(action_id).outcome is not None:
+            return False
         conn.execute(
             "UPDATE pending_actions SET execution_status = ?, executed_at = ?,"
             " execution_result = CASE hold_mode WHEN 'async' THEN ? ELSE ? END WHERE id = ?",
@@ -340,6 +390,7 @@ def record_execution(
             ip_address=ip_address,
             detail=detail,
         )
+    return True
 
 
 def _shortened(text: str) -> str:
@@ -392,16 +443,19 @@ def reject_stale_pending(reason: str) -> list[str]:
     """
     with transaction() as conn:
         rows = conn.execute("SELECT id, tool_name FROM pending_actions WHERE status='PENDING'").fetchall()
-        for row in rows:
-            update_action_status(
+        return [
+            row["id"]
+            for row in rows
+            if update_action_status(
                 row["id"],
                 "REJECTED",
                 reason,
                 resolved_by="system",
                 event="action.cancelled",
                 detail={"tool_name": row["tool_name"], "why": "server_restarted"},
+                on_hold=False,
             )
-    return [row["id"] for row in rows]
+        ]
 
 
 # ---------------------------------------------------------------------------
@@ -453,6 +507,10 @@ def use_agent_nonce(keyid: str, nonce: str, expires_at: int) -> bool:
     return cur.rowcount > 0
 
 
+# `resolved_by` when nobody with a key decided: the proxy's own rejections, and a request with no
+# known key.  A person or an agent cannot have these labels (see auth.key_mistakes).
+NOT_A_REVIEWER = ("", "system", "unknown")
+
 # Internal columns never returned by the reviewer API.
 _PRIVATE_COLUMNS = ("rpc_payload", "session_id")
 
@@ -461,7 +519,7 @@ def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
     for col in _PRIVATE_COLUMNS:
         item.pop(col, None)
-    if item.get("execution_result"):
+    if isinstance(item.get("execution_result"), str):
         item["execution_result"] = _shortened(item["execution_result"])
     try:
         item["raw_arguments"] = json.loads(item["raw_arguments"])
@@ -488,12 +546,28 @@ def get_pending_actions() -> list[dict[str, Any]]:
 
 
 def get_resolved_history(limit: int = 20) -> list[dict[str, Any]]:
+    """Without reading more of an answer than is shown: in async mode one can be megabytes long."""
     limit = max(1, min(int(limit), 1000))
-    rows = _query(
-        "SELECT * FROM pending_actions WHERE status != 'PENDING' ORDER BY resolved_at DESC LIMIT ?",
-        (limit,),
-    )
-    return [_decode_row(r) for r in rows]
+    columns = ", ".join(c for c in (*_FIXED_COLUMNS, *_RESULT_COLUMNS) if c not in _PRIVATE_COLUMNS)
+    with _lock:
+        rows = _query(
+            f"SELECT rowid AS _rowid, {columns}, execution_result IS NOT NULL AS execution_result "  # noqa: S608 (fixed names)
+            "FROM pending_actions WHERE status != 'PENDING' ORDER BY resolved_at DESC LIMIT ?",
+            (limit,),
+        )
+        items = []
+        for row in rows:
+            item = _decode_row(row)
+            rowid = item.pop("_rowid")
+            item["execution_result"] = _start_of_answer(rowid) if item["execution_result"] else None
+            items.append(item)
+    return items
+
+
+def _start_of_answer(rowid: int) -> str:
+    with get_conn().blobopen("pending_actions", "execution_result", rowid, readonly=True) as stored:
+        start = stored.read(4 * (_MAX_RESULT_CHARS + 1))  # a character takes four bytes at most
+    return _shortened(start.decode("utf-8", "ignore"))
 
 
 # ---------------------------------------------------------------------------
@@ -552,6 +626,12 @@ def insert_audit_log(
         )
 
 
+def audit_key_fits() -> bool:
+    """Whether the newest entry was written with the ESCROW_AUDIT_KEY this process has."""
+    newest = _query("SELECT * FROM audit_log ORDER BY id DESC LIMIT 1")
+    return not newest or _untouched(dict(newest[0]))
+
+
 def audit_head() -> dict[str, Any]:
     """The latest hashed audit row: {"last_id", "hash", "rows"}. `hash` is None if there is none."""
     with _lock:
@@ -571,42 +651,63 @@ def _untouched(entry: dict[str, Any]) -> bool:
     return entry["hash"] is not None and _audit_digest(entry["prev_hash"] or "", entry) == entry["hash"]
 
 
+@dataclass(slots=True)
+class _ChainCheck:
+    """Goes through entries in their order and notes the first that was changed or is missing."""
+
+    next_id: int = 1
+    prev: str | None = ""  # the hash of the entry before
+    first_bad: int | None = None
+    checked: int = 0
+
+    def add(self, entry: dict[str, Any]) -> bool:
+        """Returns True if this one entry still says what it was hashed with."""
+        if entry["id"] != self.next_id:
+            self.first_bad = self.first_bad or self.next_id
+        self.next_id = entry["id"] + 1
+        untouched = _untouched(entry)
+        if untouched and entry["prev_hash"] == self.prev:
+            self.checked += 1
+        else:
+            self.first_bad = self.first_bad or entry["id"]
+        self.prev = entry["hash"]
+        return untouched
+
+    def end(self, conn: sqlite3.Connection) -> None:
+        last_given = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'audit_log'").fetchone()
+        if last_given and last_given[0] >= self.next_id:
+            self.first_bad = self.first_bad or self.next_id
+
+
+@contextmanager
+def _snapshot() -> Iterator[sqlite3.Connection]:
+    """A connection of its own: it sees all tables as they are at one moment, and does not keep
+    the proxy waiting while a long log is read."""
+    with closing(sqlite3.connect(str(DB_PATH))) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        yield conn
+
+
 def verify_audit_chain() -> dict[str, Any]:
     """Recompute the chain, look for missing entries, and compare every action with the log.
 
     Returns {"ok", "checked", "first_bad_id", "changed_actions", "actions_not_covered"}.
-    `first_bad_id` is the first entry that was changed or is missing.  `changed_actions` are
+    `first_bad_id` is the first entry that was changed, is missing or has no hash.  An entry
+    without one proves nothing: whoever can write to the database can empty that column, so it
+    does not count as "from before entries were hashed".  `changed_actions` are
     the actions that no longer say what the log says.  `actions_not_covered` counts the ones
     held by a version that kept no fingerprint: nothing can be said about those.
     """
-    first_bad: int | None = None
-    checked = 0
+    chain = _ChainCheck()
     logged: dict[str, _Logged] = {}
     changed: list[dict[str, str]] = []
     not_covered = 0
-    # A connection of its own sees both tables as they are at one moment, and does not keep
-    # the proxy waiting while a long log is read.
-    with closing(sqlite3.connect(str(DB_PATH))) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
-        prev, next_id = "", 1
+    with _snapshot() as conn:
         for entry in map(dict, conn.execute("SELECT * FROM audit_log ORDER BY id ASC")):
-            if entry["id"] != next_id:
-                first_bad = first_bad or next_id
-            next_id = entry["id"] + 1
-            if entry["hash"] is None and not checked and first_bad is None:
-                continue  # written before hashing existed; those can only come first
-            untouched = _untouched(entry)
-            if untouched and entry["prev_hash"] == prev:
-                checked += 1
-            else:
-                first_bad = first_bad or entry["id"]
-            prev = entry["hash"]
-            if untouched and entry["action_id"]:
+            if chain.add(entry) and entry["action_id"]:
                 logged.setdefault(entry["action_id"], _Logged()).add(entry)
-        last_given = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'audit_log'").fetchone()
-        if last_given and last_given[0] >= next_id:
-            first_bad = first_bad or next_id
+        chain.end(conn)
         for action in map(dict, conn.execute("SELECT * FROM pending_actions ORDER BY created_at")):
             problem = logged.get(action["id"], _Logged()).problem(action)
             if problem == NOT_COVERED:
@@ -614,9 +715,9 @@ def verify_audit_chain() -> dict[str, Any]:
             elif problem:
                 changed.append({"action_id": action["id"], "problem": problem})
     return {
-        "ok": first_bad is None and not changed,
-        "checked": checked,
-        "first_bad_id": first_bad,
+        "ok": chain.first_bad is None and not changed,
+        "checked": chain.checked,
+        "first_bad_id": chain.first_bad,
         "changed_actions": changed,
         "actions_not_covered": not_covered,
     }
@@ -650,6 +751,9 @@ _FIXED_COLUMNS = (
     "extra_inputs",
     "hold_rule",
 )
+
+# Written with the decision and with the outcome.  The answer itself (`execution_result`) is not here.
+_RESULT_COLUMNS = ("status", "rejection_reason", "resolved_by", "resolved_at", "execution_status", "executed_at")
 
 # The entries that decide an action, and the status each one gives.
 _DECISIONS = {
@@ -687,6 +791,7 @@ class _Logged:
     resolved_by: str | None = None
     resolved_at: str | None = None
     outcome: str | None = None
+    repeated: bool = False
 
     def add(self, entry: dict[str, Any]) -> None:
         event = entry["event_type"]
@@ -694,20 +799,29 @@ class _Logged:
             self.held = True
             self.fingerprint = json.loads(entry["detail"] or "{}").get("record_sha256")
         elif event in _DECISIONS:
+            self.repeated = self.repeated or self.status != "PENDING"
             self.status = _DECISIONS[event]
             # In a timeout or a withdrawal no reviewer acted; the action then says "system".
             self.resolved_by = entry["actor"] if event in ("action.approved", "action.rejected") else "system"
             self.resolved_at = entry["created_at"]
         elif event in _OUTCOMES:
+            self.repeated = self.repeated or self.outcome is not None
             self.outcome = _OUTCOMES[event]
 
     def problem(self, action: dict[str, Any]) -> str | None:
+        if self.fingerprint is not None and self.fingerprint != _fingerprint(action):
+            return "the call was changed after it was held"
+        return self.result_problem(action)
+
+    def result_problem(self, action: dict[str, Any]) -> str | None:
         if not self.held:
             return "the audit log has no entry for this call, or that entry was changed"
         if self.fingerprint is None:
             return NOT_COVERED
-        if _fingerprint(action) != self.fingerprint:
-            return "the call was changed after it was held"
+        if self.repeated:
+            return "the audit log has more than one decision or outcome for this call"
+        if action["status"] == "PENDING" and self.status != "PENDING":
+            return f"the audit log shows that it was already {self.status.lower()}"
         if (action["status"], action["resolved_by"], action["resolved_at"]) != (
             self.status,
             self.resolved_by,
@@ -724,11 +838,29 @@ def record_problem(action: dict[str, Any]) -> str | None:
 
     Outside the event loop, read the row and call this in one `transaction()`.
     """
+    return _logged(action["id"]).problem(action) or _not_on_hold(action)
+
+
+def result_problem(action: dict[str, Any]) -> str | None:
+    """The same for the decision and the outcome only: may its agent be told what the row says?"""
+    problem = _logged(action["id"]).result_problem(action)
+    return _not_on_hold(action) if problem in (None, NOT_COVERED) else problem
+
+
+def _not_on_hold(action: dict[str, Any]) -> str | None:
+    """A call that waits in the database only.  It was put back after its decision, and with its
+    entries deleted the log does not show that; or its agent has left and that is not stored yet."""
+    if action["status"] == "PENDING" and not is_waiting(action["id"]):
+        return "the proxy does not hold this call any more"
+    return None
+
+
+def _logged(action_id: str) -> _Logged:
     logged = _Logged()
-    for entry in map(dict, _query("SELECT * FROM audit_log WHERE action_id = ? ORDER BY id", (action["id"],))):
+    for entry in map(dict, _query("SELECT * FROM audit_log WHERE action_id = ? ORDER BY id", (action_id,))):
         if _untouched(entry):
             logged.add(entry)
-    return logged.problem(action)
+    return logged
 
 
 def approved_from(action_id: str) -> str | None:

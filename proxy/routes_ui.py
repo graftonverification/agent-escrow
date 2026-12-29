@@ -6,7 +6,7 @@ import json
 from collections.abc import Iterable, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, StreamingResponse
+from fastapi.responses import JSONResponse, PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import agent_identity as _agent_identity
@@ -16,7 +16,7 @@ from . import metrics as _metrics
 from . import receipt as _receipt
 from . import safe_json as _safe_json
 from . import settings as _settings
-from .auth import load_keys, require_admin, require_approver, require_viewer
+from .auth import SIGNING_LABEL, load_keys, require_admin, require_approver, require_viewer
 from .db import get_audit_log, get_pending_actions, get_resolved_history
 from .events import broadcast, subscribe
 from .logs import log
@@ -33,10 +33,32 @@ class ResolveRequest(BaseModel):
 
 
 @router.get("/api/pending", dependencies=[Depends(require_viewer)])
-def list_pending():
+def list_pending() -> JSONResponse:
     db.ensure_db()
     # Cleaned for display: one row that cannot be encoded must not hide every other row.
-    return _safe_json.clean(get_pending_actions())
+    rows = [{**action, "shown": _shown(action)} for action in _safe_json.clean(get_pending_actions())]
+    # A finished response: made from plain rows, a long call would keep every other request waiting.
+    return JSONResponse(rows)
+
+
+def _shown(action: dict) -> dict[str, str]:
+    """What the pages print of a call, as finished text: an approval is for exactly this."""
+    return {
+        "tool_name": _safe_json.visible(action["tool_name"]),
+        "reason": _safe_json.visible(action["reason"] or ""),
+        "arguments": _safe_json.as_text(action["raw_arguments"]),
+        "extra_inputs": _safe_json.as_text(action["extra_inputs"]) if action["extra_inputs"] else "",
+    }
+
+
+def _refusal(waiting: dict, decision: str) -> str | None:
+    """Why this decision cannot be taken: the call is not the one in the log, or it was decided."""
+    problem = db.record_problem(waiting)
+    if not db.is_waiting(waiting["id"]):
+        return f"{problem}. It cannot be decided any more."
+    if problem and decision == "APPROVED":
+        return f"{problem}. It cannot be approved, only rejected."
+    return None
 
 
 @router.post("/api/resolve", dependencies=[Depends(require_approver)])
@@ -52,19 +74,20 @@ async def resolve_action(req: ResolveRequest, request: Request):
         raise HTTPException(status_code=422, detail="The request holds text that cannot be stored.")
 
     client_ip = request.client.host if request.client else None
-    problem = None
+    refusal, updated = None, False
+    refused = "action.approval_refused" if req.decision == "APPROVED" else "action.rejection_refused"
     # One step, so that nothing can change the call between the check and the decision.
     with db.transaction():
         waiting = db.get_action(req.action_id)
-        if req.decision == "APPROVED" and waiting and waiting["status"] == "PENDING":
-            problem = db.record_problem(waiting)
-        if problem:
+        if waiting and waiting["status"] == "PENDING":
+            refusal = _refusal(waiting, req.decision)
+        if refusal:
             db.insert_audit_log(
-                "action.approval_refused",
+                refused,
                 action_id=req.action_id,
                 actor=resolved_by,
                 ip_address=client_ip,
-                detail={"why": problem},
+                detail={"why": refusal},
             )
         else:
             # The conditional UPDATE (WHERE status='PENDING') is the single point of
@@ -74,11 +97,9 @@ async def resolve_action(req: ResolveRequest, request: Request):
             updated = db.update_action_status(
                 req.action_id, req.decision, rejection_reason, resolved_by=resolved_by, ip_address=client_ip
             )
-    if problem:
-        log.error("action.approval_refused", extra={"action_id": req.action_id, "why": problem})
-        raise HTTPException(
-            status_code=409, detail=f"{problem[0].upper()}{problem[1:]}. It cannot be approved, only rejected."
-        )
+    if refusal:
+        log.error(refused, extra={"action_id": req.action_id, "why": refusal})
+        raise HTTPException(status_code=409, detail=refusal[0].upper() + refusal[1:])
     if not updated:
         raise HTTPException(status_code=404, detail="Action not found or already resolved")
 
@@ -174,7 +195,9 @@ def agent_identity_overview(request: Request, limit: int = Query(25, ge=1, le=20
         "keys": keys,
         "failures": failures[:limit],
         # Labels only, never the API keys themselves: what a signing key can be registered for.
-        "agents": sorted({info.label for info in load_keys().values() if info.role == "agent"}),
+        "agents": sorted(
+            {i.label for i in load_keys().values() if i.role == "agent" and SIGNING_LABEL.fullmatch(i.label)}
+        ),
         "can_manage": getattr(request.state, "role", None) == "admin",
     }
 

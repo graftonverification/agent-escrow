@@ -5,9 +5,13 @@ export interface EscrowAction {
   category: string
   risk_level: 'CRITICAL' | 'HIGH' | 'MEDIUM' | 'LOW'
   reason: string | null
+  // Only `shown` is for printing.  JavaScript rounds a long number in these two, and they can hold
+  // characters that no page shows.
   raw_arguments: Record<string, unknown>
-  // Everything else that reaches the tool with this call; empty for most calls.
   extra_inputs?: Record<string, unknown>
+  // For a call that waits: what is sent if it is approved, as text made by the server.
+  // `extra_inputs` is everything outside the arguments, and empty for many calls.
+  shown?: { tool_name: string; reason: string; arguments: string; extra_inputs: string }
   // The rule that held it. Absent when the name of the tool was enough.
   hold_rule?: string | null
   // Set when the stored call is not the one in the audit log: somebody changed the database.

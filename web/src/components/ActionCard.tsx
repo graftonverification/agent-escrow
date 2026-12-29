@@ -1,6 +1,7 @@
 'use client'
 
 import type { RefObject } from 'react'
+import { canApprove } from '@/keys'
 import type { EscrowAction } from '@/types'
 
 // PRD-specified colors: CRITICAL=Red, HIGH=Amber, MEDIUM=Blue, LOW=Blue
@@ -23,8 +24,9 @@ const CATEGORY_COLOR: Record<string, string> = {
   READ:          'text-green-400',
 }
 
+// Long lines wrap: nothing of the call may lie out of sight to the right.
 const INPUT_BOX =
-  'mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed'
+  'mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed whitespace-pre-wrap break-words'
 
 function relTime(iso: string): string {
   const s = Math.floor((Date.now() - new Date(iso).getTime()) / 1000)
@@ -54,6 +56,7 @@ export default function ActionCard({
 }: Props) {
   const riskCls = RISK_BADGE[action.risk_level] ?? 'border-gray-700 bg-gray-900 text-gray-300'
   const catCls  = CATEGORY_COLOR[action.category] ?? 'text-gray-400'
+  const shown   = action.shown
 
   return (
     <div
@@ -70,7 +73,7 @@ export default function ActionCard({
       <div className="flex items-start justify-between gap-3">
         <div className="space-y-1 min-w-0">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-white">{action.tool_name}</span>
+            <span className="font-semibold text-white min-w-0 break-words">{shown?.tool_name}</span>
             <span className={`inline-block border text-xs font-bold px-2 py-0.5 rounded ${riskCls}`}>
               {action.risk_level}
             </span>
@@ -95,7 +98,7 @@ export default function ActionCard({
 
       {action.problem && (
         <p role="alert" className="text-sm text-red-300 bg-red-950 border border-red-700 rounded-lg p-3">
-          Do not rely on what is shown here: {action.problem}. It cannot be approved, only rejected.
+          Do not rely on what is shown here: {action.problem}. It cannot be approved.
           Find out who can change the database.
         </p>
       )}
@@ -103,7 +106,7 @@ export default function ActionCard({
       {/* Agent reason */}
       {action.reason && action.reason !== 'No justification provided by agent.' && (
         <p className="text-sm text-gray-300 italic border-l-2 border-gray-700 pl-3">
-          &ldquo;{action.reason}&rdquo;
+          &ldquo;{shown?.reason}&rdquo;
         </p>
       )}
 
@@ -116,13 +119,13 @@ export default function ActionCard({
           </svg>
           Arguments
         </summary>
-        <pre className={INPUT_BOX}>{JSON.stringify(action.raw_arguments, null, 2)}</pre>
+        <pre className={INPUT_BOX}>{shown?.arguments}</pre>
       </details>
 
-      {Object.keys(action.extra_inputs ?? {}).length > 0 && (
+      {shown?.extra_inputs && (
         <div className="text-xs text-gray-400">
           Also sent with this call, outside the arguments
-          <pre className={INPUT_BOX}>{JSON.stringify(action.extra_inputs, null, 2)}</pre>
+          <pre className={INPUT_BOX}>{shown.extra_inputs}</pre>
         </div>
       )}
 
@@ -130,7 +133,7 @@ export default function ActionCard({
       <div className="flex items-center gap-3 pt-1">
         <button
           onClick={(e) => { e.stopPropagation(); onApprove() }}
-          disabled={Boolean(action.problem)}
+          disabled={!canApprove(action)}
           className="flex items-center gap-1.5 px-4 py-2 bg-green-800 hover:bg-green-700 active:bg-green-900 text-green-100 text-sm rounded-lg font-medium transition-colors disabled:opacity-40 disabled:pointer-events-none"
         >
           Approve

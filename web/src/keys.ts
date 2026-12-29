@@ -10,6 +10,18 @@ export interface KeyPress {
   target: unknown
 }
 
+// A call that waits for a decision.
+export interface Waiting {
+  id: string
+  blocked?: boolean   // it can be rejected, not approved
+}
+
+// For the Approve button and the key alike.  Without `shown` the page does not know what would be
+// sent (the proxy is older than the page); with a problem it cannot be relied on.
+export function canApprove(call: { problem?: string | null; shown?: unknown }): boolean {
+  return !call.problem && Boolean(call.shown)
+}
+
 export type Command =
   | { kind: 'approve' | 'reject' | 'select'; id: string }
   | { kind: 'cancel' }
@@ -23,11 +35,11 @@ function isTyping(target: unknown): boolean {
 
 // The selected call, or null once it is not waiting any more.  A selection is a call, never a
 // place in the list: the next call would move into that place, and J would approve it.
-export function stillSelected(selected: string | null, waiting: string[]): string | null {
-  return selected !== null && waiting.includes(selected) ? selected : null
+export function stillSelected(selected: string | null, waiting: Waiting[]): string | null {
+  return waiting.some(call => call.id === selected) ? selected : null
 }
 
-export function commandFor(press: KeyPress, waiting: string[], selected: string | null): Command | null {
+export function commandFor(press: KeyPress, waiting: Waiting[], selected: string | null): Command | null {
   // Ctrl+J, Cmd+K and the like belong to the browser.
   if (isTyping(press.target) || press.ctrlKey || press.metaKey || press.altKey) return null
   if (press.key === 'Escape') return { kind: 'cancel' }
@@ -36,14 +48,15 @@ export function commandFor(press: KeyPress, waiting: string[], selected: string 
   if (press.key === 'ArrowDown' || press.key === 'ArrowUp') {
     if (waiting.length === 0) return null
     const down = press.key === 'ArrowDown'
-    if (id === null) return { kind: 'select', id: down ? waiting[0] : waiting[waiting.length - 1] }
-    const next = waiting.indexOf(id) + (down ? 1 : -1)
-    return { kind: 'select', id: waiting[Math.max(0, Math.min(next, waiting.length - 1))] }
+    if (id === null) return { kind: 'select', id: waiting[down ? 0 : waiting.length - 1].id }
+    const next = waiting.findIndex(call => call.id === id) + (down ? 1 : -1)
+    return { kind: 'select', id: waiting[Math.max(0, Math.min(next, waiting.length - 1))].id }
   }
 
   const letter = press.key.toLowerCase()
   if (letter !== 'j' && letter !== 'k') return null
   // A key that is held down repeats, and would decide one call after another.
   if (press.repeat || id === null) return null
-  return { kind: letter === 'j' ? 'approve' : 'reject', id }
+  if (letter === 'k') return { kind: 'reject', id }
+  return waiting.some(call => call.id === id && call.blocked) ? null : { kind: 'approve', id }
 }

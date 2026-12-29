@@ -46,8 +46,6 @@ SIGNED_FIELDS = (
     "approved_at",
     "issued_at",
 )
-# Not a person's decision: the proxy's own rejections, and a request with no known key.
-_NOT_A_REVIEWER = ("", "system", "unknown")
 
 
 class ReceiptError(RuntimeError):
@@ -71,7 +69,7 @@ def issue(action: dict[str, Any]) -> dict[str, Any]:
     if action.get("status") != "APPROVED":
         raise NoReceipt("only an approved action has a receipt")
     approver = (action.get("resolved_by") or "").strip()
-    if approver in _NOT_A_REVIEWER or not action.get("resolved_at"):
+    if approver in db.NOT_A_REVIEWER or not action.get("resolved_at"):
         raise NoReceipt("this action has no recorded reviewer")
     problem = db.record_problem(action)
     if problem:
@@ -130,7 +128,7 @@ def problems(receipt: Any, trusted_public_pem: str, arguments: Any = _NO_ARGUMEN
     except (invalid, KeyError, ValueError, TypeError):
         return ["the signature does not match: the receipt was changed, or another key signed it"]
     found = []
-    if receipt["decision"] != "APPROVED" or receipt["approved_by"] in _NOT_A_REVIEWER:
+    if receipt["decision"] != "APPROVED" or receipt["approved_by"] in db.NOT_A_REVIEWER:
         found.append("the receipt does not record an approval by a reviewer")
     if arguments is not _NO_ARGUMENTS and arguments_digest(arguments) != receipt["arguments_sha256"]:
         found.append("these are not the arguments that were approved")

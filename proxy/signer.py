@@ -21,11 +21,14 @@ stays on the agent's machine and the agent itself never holds it.
 
 It listens on 127.0.0.1 only, and that cannot be changed: whatever can reach this port can
 act as the agent. On a machine that other people or programs share, set SIGNER_LOCAL_TOKEN.
-It refuses to send the API key over plain http to anything but this machine.
+A request that comes from a web page is refused, because any page open in a browser on this
+machine can reach the port. It refuses to send the API key over plain http to anything but
+this machine.
 """
 
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 import sys
@@ -36,7 +39,7 @@ from urllib.parse import urlsplit
 
 import httpx
 from fastapi import FastAPI, Request
-from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.background import BackgroundTask
 
 from . import agent_identity, checkpoint
@@ -115,11 +118,29 @@ def _rpc_error(status: int, message: str) -> JSONResponse:
     )
 
 
+def _from_a_web_page(request: Request) -> bool:
+    """Browsers add Origin to every such POST. The Host check stops a page whose own host name
+    was pointed at this machine (DNS rebinding)."""
+    try:
+        host = urlsplit("//" + request.headers.get("host", "")).hostname
+    except ValueError:
+        host = None
+    return "origin" in request.headers or host not in LOCAL_HOSTS
+
+
+async def _hung_up(request: Request) -> None:
+    """Return once the agent has closed the connection."""
+    while (await request.receive())["type"] != "http.disconnect":
+        pass
+
+
 def build_app(config: SignerConfig, transport: Any = None) -> FastAPI:
     app = FastAPI(title="AgentEscrow signer", docs_url=None, redoc_url=None, openapi_url=None)
 
     @app.post("/mcp")
     async def forward(request: Request):
+        if _from_a_web_page(request):
+            return _rpc_error(403, "The signer works for programs on this machine, not for web pages.")
         if config.local_token:
             given = request.headers.get("authorization", "")
             if not hmac.compare_digest(given.encode(), f"Bearer {config.local_token}".encode()):
@@ -132,13 +153,26 @@ def build_app(config: SignerConfig, transport: Any = None) -> FastAPI:
         )
         # No read timeout: a held call stays open until a person decides.
         client = httpx.AsyncClient(transport=transport, timeout=httpx.Timeout(30.0, read=None))
+        sending = asyncio.ensure_future(
+            client.send(client.build_request("POST", config.url, content=body, headers=headers), stream=True)
+        )
+        gone = asyncio.ensure_future(_hung_up(request))
         try:
-            reply = await client.send(
-                client.build_request("POST", config.url, content=body, headers=headers), stream=True
-            )
+            await asyncio.wait({sending, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if not sending.done():
+                # The agent hanging up cancels the forwarded request, so a held call it stopped
+                # waiting for is rejected by the proxy rather than left open.
+                sending.cancel()
+                await asyncio.wait({sending})
+                await client.aclose()
+                return Response(status_code=204)  # nobody is there to read it
+            reply = sending.result()
         except httpx.HTTPError as exc:
             await client.aclose()
             return _rpc_error(502, f"The signer could not reach the proxy: {type(exc).__name__}.")
+        finally:
+            gone.cancel()
+            sending.cancel()  # does nothing once it is done
 
         async def close() -> None:
             await reply.aclose()

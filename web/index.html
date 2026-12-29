@@ -4,7 +4,8 @@
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>Grafton Approvals — Reviewer</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Made by `npm run plain-css`. Nothing here comes from another site: the reviewer's key is in this page. -->
+  <link rel="stylesheet" href="plain.css">
   <style>
     @keyframes fadeIn { from { opacity: 0; transform: translateY(-6px); } to { opacity: 1; transform: translateY(0); } }
     .fade-in { animation: fadeIn 0.18s ease-out; }
@@ -31,6 +32,7 @@
         <span id="live-dot" class="pulse-dot inline-block w-1.5 h-1.5 rounded-full bg-green-500"></span>
         <span id="last-refresh">connecting…</span>
       </span>
+      <button id="sign-out" onclick="signOut()" class="hidden hover:text-gray-200 transition-colors">sign out</button>
       <a href="/docs" target="_blank" class="hover:text-gray-200 transition-colors">API docs ↗</a>
     </div>
   </header>
@@ -106,8 +108,11 @@
       if (askedForKey) return;
       askedForKey = true;
       const k = prompt((msg ? msg + '\n\n' : '') + 'Enter your Grafton Approvals API key (leave blank if auth is disabled):', apiKey());
-      if (k !== null) { localStorage.setItem(KEY_STORAGE, k.trim()); askedForKey = false; }
+      if (k !== null) { localStorage.setItem(KEY_STORAGE, k.trim()); askedForKey = false; showSignOut(); }
     }
+    function showSignOut() { document.getElementById('sign-out').classList.toggle('hidden', !apiKey()); }
+    function signOut() { localStorage.removeItem(KEY_STORAGE); location.reload(); }
+    showSignOut();
     async function api(path, opts = {}) {
       const headers = Object.assign({}, opts.headers || {});
       if (apiKey()) headers['X-Api-Key'] = apiKey();
@@ -149,8 +154,12 @@
     function esc(s) {
       return String(s)
         .replace(/&/g, '&amp;').replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+        .replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
     }
+
+    // The buttons get the id from their card. Never write a value into an onclick: the browser
+    // turns &#39; back into a quote before it runs the script there.
+    function idOf(element) { return element.closest('[data-id]').dataset.id; }
 
     function relTime(iso) {
       if (!iso) return '–';
@@ -175,17 +184,19 @@
     // Card rendering
     // -------------------------------------------------------------------------
 
+    // `a.shown` is text made by the server: what is sent if the call is approved. JSON.stringify
+    // would round a long number and show nothing of some characters. Long lines wrap, so that
+    // nothing lies out of sight to the right.
     function renderCard(a) {
-      const argsStr = JSON.stringify(a.raw_arguments || {}, null, 2);
-      const extra = Object.keys(a.extra_inputs || {}).length ? JSON.stringify(a.extra_inputs, null, 2) : '';
+      const id = esc(a.id);
       return `
-        <div id="card-${a.id}" class="fade-in border border-gray-800 rounded-xl bg-gray-900 p-5 space-y-4">
+        <div id="card-${id}" data-id="${id}" class="fade-in border border-gray-800 rounded-xl bg-gray-900 p-5 space-y-4">
 
           <!-- title row -->
           <div class="flex items-start justify-between gap-3">
             <div class="space-y-1 min-w-0">
               <div class="flex flex-wrap items-center gap-2">
-                <span class="font-semibold text-white truncate">${esc(a.tool_name)}</span>
+                <span class="font-semibold text-white min-w-0 break-words">${esc(a.shown.tool_name)}</span>
                 ${riskBadge(a.risk_level)}
                 ${catLabel(a.category)}
               </div>
@@ -199,12 +210,12 @@
           </div>
 
           ${a.problem
-            ? `<p role="alert" class="text-sm text-red-300 bg-red-950 border border-red-700 rounded-lg p-3">Do not rely on what is shown here: ${esc(a.problem)}. It cannot be approved, only rejected. Find out who can change the database.</p>`
+            ? `<p role="alert" class="text-sm text-red-300 bg-red-950 border border-red-700 rounded-lg p-3">Do not rely on what is shown here: ${esc(a.problem)}. It cannot be approved. Find out who can change the database.</p>`
             : ''}
 
           <!-- agent reason -->
           ${a.reason && a.reason !== 'No justification provided by agent.'
-            ? `<p class="text-sm text-gray-300 italic border-l-2 border-gray-700 pl-3">${esc(a.reason)}</p>`
+            ? `<p class="text-sm text-gray-300 italic border-l-2 border-gray-700 pl-3">${esc(a.shown.reason)}</p>`
             : ''}
 
           <!-- open from the start: an approval is for exactly this input, so it must be in sight -->
@@ -215,35 +226,35 @@
               </svg>
               Arguments
             </summary>
-            <pre class="mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed">${esc(argsStr)}</pre>
+            <pre class="mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed whitespace-pre-wrap break-words">${esc(a.shown.arguments)}</pre>
           </details>
-          ${extra
+          ${a.shown.extra_inputs
             ? `<div class="text-xs text-gray-400">Also sent with this call, outside the arguments
-                <pre class="mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed">${esc(extra)}</pre>
+                <pre class="mt-2 max-h-96 bg-gray-950 border border-gray-800 rounded-lg p-3 overflow-auto text-gray-300 leading-relaxed whitespace-pre-wrap break-words">${esc(a.shown.extra_inputs)}</pre>
               </div>`
             : ''}
 
           <!-- actions -->
           <div class="flex items-center gap-3 pt-1">
-            <button onclick="approve('${a.id}')" ${a.problem ? 'disabled' : ''}
+            <button onclick="approve(idOf(this))" ${a.problem ? 'disabled' : ''}
               class="px-4 py-2 bg-green-800 hover:bg-green-700 active:bg-green-900 text-green-100 text-sm rounded-lg font-medium transition-colors disabled:opacity-40 disabled:pointer-events-none">
               Approve
             </button>
 
             <!-- reject: button → inline form -->
-            <button id="reject-btn-${a.id}" onclick="showReject('${a.id}')"
+            <button id="reject-btn-${id}" onclick="showReject(idOf(this))"
               class="px-4 py-2 bg-red-900 hover:bg-red-800 active:bg-red-950 text-red-200 text-sm rounded-lg font-medium transition-colors">
               Reject
             </button>
-            <div id="reject-form-${a.id}" class="hidden flex-1 flex items-center gap-2">
-              <input id="reject-reason-${a.id}" type="text" placeholder="Reason (optional)"
+            <div id="reject-form-${id}" class="hidden flex-1 flex items-center gap-2">
+              <input id="reject-reason-${id}" type="text" placeholder="Reason (optional)"
                 class="flex-1 bg-gray-800 border border-gray-700 rounded-lg px-3 py-2 text-sm text-white placeholder-gray-500 focus:outline-none focus:border-red-500 transition-colors"
-                onkeydown="if(event.key==='Enter') confirmReject('${a.id}'); if(event.key==='Escape') cancelReject('${a.id}')">
-              <button onclick="confirmReject('${a.id}')"
+                onkeydown="if(event.key==='Enter') confirmReject(idOf(this)); if(event.key==='Escape') cancelReject(idOf(this))">
+              <button onclick="confirmReject(idOf(this))"
                 class="px-3 py-2 bg-red-700 hover:bg-red-600 text-white text-sm rounded-lg font-medium transition-colors whitespace-nowrap">
                 Confirm
               </button>
-              <button onclick="cancelReject('${a.id}')"
+              <button onclick="cancelReject(idOf(this))"
                 class="px-3 py-2 bg-gray-700 hover:bg-gray-600 text-white text-sm rounded-lg font-medium transition-colors">
                 ✕
               </button>

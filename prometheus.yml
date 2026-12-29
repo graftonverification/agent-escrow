@@ -9,7 +9,8 @@ scrape_configs:
 
     # Pass a viewer-role API key so the scraper can reach /metrics.
     # Generate one with: python -c "import secrets; print('sk_' + secrets.token_hex(16))"
-    # Then set ESCROW_SCRAPE_KEY in your environment.
+    # Then add it to ESCROW_KEYS and write it to escrow_scrape_key.txt, with no newline at the end
+    # (docker-compose.yml mounts that file at the path below).
     authorization:
       type: Bearer
       credentials_file: /etc/prometheus/escrow_scrape_key.txt

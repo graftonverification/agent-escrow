@@ -14,9 +14,12 @@ rules:
   # ASCII letters, digits and _ - . / : only.  A read verb in any other position
   # never counts.
   #
-  # Left out on purpose: fetch (fetches URLs, so data can leave), query and
-  # execute (run SQL or code), export, download.  They are `state_words`, so
-  # "get_export" and "jira_get_download" are held as well.
+  # Left out on purpose: fetch (fetches URLs, so data can leave), execute (runs
+  # code), export, download, and query (runs SQL).  The first four hold a name
+  # that starts with a read verb as well ("get_export", "jira_get_download").
+  # "query" does not, because real reads use it as a noun ("get_query_results"):
+  # "read_query" runs without review unless one of the SQL argument rules below
+  # holds it.  Put your SQL tools on `always_hold` to have every call reviewed.
   auto_approve_verbs:
     - get
     - list

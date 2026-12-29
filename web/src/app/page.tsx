@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from 'react'
 import ActionCard from '@/components/ActionCard'
 import AgentIdentityPanel from '@/components/AgentIdentityPanel'
 import HistoryTable from '@/components/HistoryTable'
-import { commandFor, stillSelected } from '@/keys'
+import { canApprove, commandFor, stillSelected } from '@/keys'
 import type { AgentIdentity, EscrowAction } from '@/types'
 
 const API = process.env.NEXT_PUBLIC_API_URL ?? ''
@@ -142,8 +142,7 @@ export default function Dashboard() {
   }, [key, authError, fetchPending, fetchHistory, fetchIdentity])
 
   // A selected call that is decided, times out or is withdrawn takes the selection with it.
-  const waiting = pending.map(action => action.id)
-  const selected = stillSelected(selectedId, waiting)
+  const selected = stillSelected(selectedId, pending)
 
   // Never decide on a call that is out of sight.
   useEffect(() => {
@@ -220,7 +219,8 @@ export default function Dashboard() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const command = commandFor(e, pending.map(action => action.id), selectedId)
+      const waiting = pending.map(call => ({ id: call.id, blocked: !canApprove(call) }))
+      const command = commandFor(e, waiting, selectedId)
       if (!command) return
       e.preventDefault()
       if (command.kind === 'approve') handleApprove(command.id)

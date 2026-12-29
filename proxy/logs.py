@@ -9,12 +9,13 @@ from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import sys
 from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import unquote_plus
+
+from . import settings
 
 _RESERVED = set(vars(logging.makeLogRecord({})).keys()) | {"message", "asctime"}
 
@@ -80,7 +81,7 @@ def setup() -> None:
     handler.setFormatter(JsonFormatter())
     root = logging.getLogger("escrow")
     root.handlers[:] = [handler]
-    root.setLevel(os.environ.get("ESCROW_LOG_LEVEL", "INFO").upper())
+    root.setLevel(settings.log_level())
     root.propagate = False
     access = logging.getLogger("uvicorn.access")
     if not any(isinstance(f, RedactQuerySecrets) for f in access.filters):

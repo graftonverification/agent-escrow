@@ -35,7 +35,8 @@ _test_transport: Any = None
 # 2026-07-28's mirrored headers (`mcp-method`, `mcp-name`, `mcp-param-*`) are
 # deliberately absent: they are minted from the body being sent instead
 # (`mirrored_headers.for_upstream`), never copied from the agent's request.
-_PASSTHROUGH_REQUEST_HEADERS = ("mcp-session-id", "mcp-protocol-version", "last-event-id")
+# `last-event-id` is absent too: it belongs to a GET, and /mcp has none.
+_PASSTHROUGH_REQUEST_HEADERS = ("mcp-session-id", "mcp-protocol-version")
 # Response headers copied from the upstream back to the agent.
 _PASSTHROUGH_RESPONSE_HEADERS = ("mcp-session-id",)
 
@@ -81,13 +82,6 @@ def _unknown(rpc_id: Any, code: int, what_happened: str) -> ForwardResult:
 def no_answer(rpc_id: Any) -> ForwardResult:
     """A tool call answered with "accepted" and nothing else: only a notification may be."""
     return _unknown(rpc_id, -32004, "The upstream MCP server accepted the call but sent no result.")
-
-
-def _upstream_timeout() -> float:
-    try:
-        return float(os.environ.get("MCP_UPSTREAM_TIMEOUT", "30"))
-    except ValueError:
-        return 30.0
 
 
 def _clean_text(text: str) -> str:
@@ -165,7 +159,7 @@ def _parse_sse(text: str, rpc_id: Any) -> dict | None:
 
 
 async def forward_full(payload: dict, headers: dict | None = None) -> ForwardResult:
-    upstream_url = os.environ.get("MCP_UPSTREAM_URL")
+    upstream_url = settings.upstream_url()
     rpc_id = payload.get("id")
     is_notification = "id" not in payload
 
@@ -203,21 +197,23 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
     if _test_transport is not None:
         client_kwargs["transport"] = _test_transport
 
-    timeout = _upstream_timeout()
-
-    # Encode the request here, outside the block below, so that a request we cannot encode is
-    # never reported as a bad reply from the upstream. /mcp refuses such bodies at the door;
-    # this is for a request stored before that check existed.
-    try:
-        content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode("utf-8")
-    except ValueError:
-        return _error(
-            rpc_id, -32600, "The request holds text or a number that cannot be sent on. Nothing was forwarded."
-        )
+    timeout = settings.upstream_timeout()
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.post(upstream_url, content=content, headers=out_headers, timeout=timeout)
+            # Made here and not in the sending, so that a request that cannot be made is never
+            # reported as sent, or as a bad reply: the agent's headers can hold text that is not
+            # allowed in one, and a body stored before /mcp refused such text cannot be encoded.
+            try:
+                content = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), allow_nan=False).encode()
+                request = client.build_request(
+                    "POST", upstream_url, content=content, headers=out_headers, timeout=timeout
+                )
+            except (ValueError, RecursionError, httpx.InvalidURL):
+                return _error(
+                    rpc_id, -32600, "The request holds text or a number that cannot be sent on. Nothing was forwarded."
+                )
+            resp = await client.send(request)
             if resp.status_code >= 400:
                 return _http_error(resp, rpc_id, had_session="mcp-session-id" in out_headers)
             resp.raise_for_status()
@@ -279,7 +275,7 @@ async def end_session(headers: dict | None) -> EndSessionResult:
     does not let clients end sessions) keep their meaning; anything else is
     a 502.
     """
-    upstream_url = os.environ.get("MCP_UPSTREAM_URL")
+    upstream_url = settings.upstream_url()
     if not upstream_url:
         if settings.is_dev():
             return EndSessionResult(200, None, "No upstream configured (dev mode); nothing to end.")
@@ -297,10 +293,10 @@ async def end_session(headers: dict | None) -> EndSessionResult:
 
     try:
         async with httpx.AsyncClient(**client_kwargs) as client:
-            resp = await client.delete(upstream_url, headers=out_headers, timeout=_upstream_timeout())
+            resp = await client.delete(upstream_url, headers=out_headers, timeout=settings.upstream_timeout())
     except httpx.TimeoutException:
         return EndSessionResult(504, None, "Upstream MCP server timed out; the session may or may not have ended.")
-    except httpx.RequestError:
+    except (httpx.RequestError, httpx.InvalidURL, ValueError):  # ValueError: text not allowed in a header
         return EndSessionResult(502, None, "Could not reach upstream MCP server.")
 
     status = resp.status_code
