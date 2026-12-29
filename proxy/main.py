@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse, RedirectResponse, Response, Streamin
 from fastapi.staticfiles import StaticFiles
 
 from . import agent_identity, db, logs, mirrored_headers, safe_json, settings
-from .auth import api_key_middleware, require_agent, short_keys
+from .auth import EXAMPLE_KEY, SHORT_KEY, api_key_middleware, require_agent, short_keys
 from .config import load_policy, policy_source
 from .events import broadcast
 from .forwarder import end_session, forward_full
@@ -71,6 +71,11 @@ async def lifespan(app: FastAPI):
     logs.setup()
     settings.validate_startup()
     db.init_db()
+    if not db.audit_key_fits():
+        log.warning(
+            "audit.other_key",
+            extra={"why": "the newest audit entry does not fit ESCROW_AUDIT_KEY: /api/audit/verify will report it"},
+        )
     load_policy()
     stale = db.reject_stale_pending("Server restarted; action could not be held.")
     for action_id in stale:
@@ -110,13 +115,16 @@ async def lifespan(app: FastAPI):
 
 
 def _warn_about_weak_settings() -> None:
-    if not os.environ.get("ESCROW_AUDIT_KEY"):
+    audit_key = os.environ.get("ESCROW_AUDIT_KEY", "").strip()
+    if not audit_key:
         log.warning(
             "audit.no_key",
             extra={"why": "ESCROW_AUDIT_KEY is not set: who can write to the database can change calls and log alike"},
         )
-    if labels := short_keys():
-        log.warning("auth.short_key", extra={"labels": labels, "why": "an API key this short can be guessed"})
+    elif len(audit_key) < SHORT_KEY or EXAMPLE_KEY in audit_key:
+        log.warning("audit.weak_key", extra={"why": "ESCROW_AUDIT_KEY can be guessed, and is then as good as none"})
+    if short := short_keys():
+        log.warning("auth.short_key", extra={"which": short, "why": "an API key this short can be guessed"})
     if settings.agent_signature_mode() != "off" and not settings.public_authority():
         log.warning(
             "agent.signature_any_host",
@@ -396,7 +404,7 @@ async def handle_mcp(request: Request):
     if (
         settings.hold_mode() == "wait"
         and "text/event-stream" in request.headers.get("accept", "")
-        and classify_call(params, dict(request.headers))[0]["action"] == "HOLD"
+        and classify_call(payload, dict(request.headers))[0]["action"] == "HOLD"
     ):
         meta = params.get("_meta")
         token = meta.get("progressToken") if isinstance(meta, dict) else None

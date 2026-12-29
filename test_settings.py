@@ -68,6 +68,7 @@ def test_blank_means_the_default(monkeypatch):
     assert (settings.rejection_style(), settings.agent_signature_mode()) == ("error", "off")
     assert (settings.hold_timeout(), settings.upstream_timeout(), settings.heartbeat_seconds()) == (300, 30, 15)
     assert settings.max_body_bytes() == settings.DEFAULT_MAX_BODY_BYTES
+    assert settings.log_level() == "INFO"  # regression: blank stopped the start without a reason
 
 
 @pytest.mark.parametrize(
@@ -81,11 +82,44 @@ def test_blank_means_the_default(monkeypatch):
         ("MCP_UPSTREAM_TIMEOUT", "inf"),
         ("MCP_UPSTREAM_TIMEOUT", "30s"),
         ("ESCROW_HEARTBEAT_SECONDS", "often"),
+        ("ESCROW_LOG_LEVEL", "loud"),
+        # With one of these no signature can ever fit.
+        ("ESCROW_PUBLIC_AUTHORITY", "https://escrow.example.com"),
+        ("ESCROW_PUBLIC_AUTHORITY", "escrow.example.com/mcp"),
+        ("ESCROW_PUBLIC_AUTHORITY", "escrow.example.com:port"),
+        ("MCP_UPSTREAM_URL", "mcp.example.com/mcp"),
+        ("MCP_UPSTREAM_URL", "ftp://mcp.example.com/mcp"),
+        ("MCP_UPSTREAM_URL", "https:///mcp"),
+        ("MCP_UPSTREAM_URL", "https://mcp.example.com:99999/mcp"),
+        ("MCP_UPSTREAM_URL", "https://mcp.example.com:port/mcp"),
     ],
 )
 def test_a_value_that_means_nothing_stops_the_start(monkeypatch, name, value):
     monkeypatch.setenv(name, value)
     with pytest.raises(settings.ConfigError, match=name):
+        settings.validate_startup()
+
+
+def test_an_upstream_address_is_not_repeated_in_the_message(monkeypatch):
+    monkeypatch.setenv("MCP_UPSTREAM_URL", "htps://user:password@mcp.example.com/mcp")
+    with pytest.raises(settings.ConfigError) as refused:
+        settings.validate_startup()
+    assert "password" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    "host", ["escrow.example.com", "Escrow.Example.com:8443", "10.0.0.5", "[::1]:4000", "escrow_1"]
+)
+def test_a_host_with_or_without_a_port_is_fine(monkeypatch, host):
+    monkeypatch.setenv("ESCROW_PUBLIC_AUTHORITY", host)
+    settings.validate_startup()
+
+
+def test_a_blank_upstream_is_no_upstream(monkeypatch):
+    monkeypatch.setenv("ESCROW_KEYS", "bot:agent:0123456789abcdef")
+    monkeypatch.setenv("ESCROW_MODE", "production")
+    monkeypatch.setenv("MCP_UPSTREAM_URL", "  ")
+    with pytest.raises(settings.ConfigError, match="MCP_UPSTREAM_URL is not set"):
         settings.validate_startup()
 
 
@@ -102,6 +136,8 @@ def test_a_value_that_means_nothing_stops_the_start(monkeypatch, name, value):
         (":agent:sk_first", "entry 1 of ESCROW_KEYS is not label:role:key"),
         ("bot:sk_first:agent", "entry 1 of ESCROW_KEYS has a role"),
         ("bot:agent:sk_first|alice:admin:sk_first", "entry 2 of ESCROW_KEYS has the same key as entry 1"),
+        ("bot:agent:sk_first,alice:approver:sk_second", "entry 1 of ESCROW_KEYS has another entry inside its key"),
+        ("bot:agent:sk_first\nalice:approver:sk_second", "entry 1 of ESCROW_KEYS has another entry inside its key"),
         ("System:approver:sk_first", "entry 1 of ESCROW_KEYS has a label that the record uses"),
         ("unknown:approver:sk_first", "entry 1 of ESCROW_KEYS has a label that the record uses"),
     ],
@@ -142,16 +178,25 @@ def test_the_published_example_keys_do_not_work_in_production(monkeypatch):
 
 
 def test_weak_settings_are_named_at_the_start(monkeypatch, caplog):
-    monkeypatch.setenv("ESCROW_KEYS", "bot:agent:short|alice:approver:0123456789abcdef")
+    # In entry 3 label and key are swapped. Regression: the log showed the "label" of a short key.
+    monkeypatch.setenv("ESCROW_KEYS", "bot:agent:short|alice:approver:0123456789abcdef|sk_0123456789abcdef:viewer:vik")
+    monkeypatch.setenv("ESCROW_API_KEY", "shorter")
     monkeypatch.setenv("ESCROW_AGENT_SIGNATURES", "required")
     main._warn_about_weak_settings()
     events = {r.getMessage(): r for r in caplog.records}
     assert set(events) == {"audit.no_key", "auth.short_key", "agent.signature_any_host"}
-    assert events["auth.short_key"].labels == ["bot"]
+    assert events["auth.short_key"].which == ["entry 1 of ESCROW_KEYS", "entry 3 of ESCROW_KEYS", "ESCROW_API_KEY"]
+    assert "sk_" not in json.dumps([vars(r) for r in caplog.records], default=str)
     caplog.clear()
+    monkeypatch.delenv("ESCROW_API_KEY")
     monkeypatch.setenv("ESCROW_KEYS", "bot:agent:0123456789abcdef")
     monkeypatch.setenv("ESCROW_PUBLIC_AUTHORITY", "escrow.example.com")
-    monkeypatch.setenv("ESCROW_AUDIT_KEY", "secret")
+    for weak in ("x", "   ", "sk_CHANGE_ME_0123456789"):
+        monkeypatch.setenv("ESCROW_AUDIT_KEY", weak)
+        main._warn_about_weak_settings()
+        assert [r.getMessage() for r in caplog.records] == ["audit.weak_key" if weak.strip() else "audit.no_key"]
+        caplog.clear()
+    monkeypatch.setenv("ESCROW_AUDIT_KEY", "0123456789abcdef")
     main._warn_about_weak_settings()
     assert not caplog.records
 

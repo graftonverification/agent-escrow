@@ -8,9 +8,12 @@ amount.  So nothing relies on a stored call before it has been compared with the
 import asyncio
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
+import time
+from contextlib import closing
 
 import httpx
 import pytest
@@ -19,7 +22,7 @@ from httpx import ASGITransport, AsyncClient
 
 import proxy.forwarder as forwarder_module
 from conftest import wait_until_held
-from proxy import agent_identity, checkpoint, db, main, proxy_engine
+from proxy import agent_identity, checkpoint, db, logs, main, proxy_engine
 from proxy.main import app
 from proxy.proxy_engine import execute_approved_async, process_mcp_call
 
@@ -198,6 +201,120 @@ async def test_a_call_that_ran_cannot_be_put_back_and_approved_again(client):
     assert len(seen) == 1
 
 
+async def _ran(client) -> str:
+    action_id, _ = await _hold()
+    assert (await _decide(client, action_id)).status_code == 200
+    await _outcome(action_id)
+    return action_id
+
+
+def _put_back(action_id: str) -> None:
+    _change(action_id, status="PENDING", resolved_by=None, resolved_at=None, execution_status=None)
+
+
+def _agent_hears_unknown(action_id: str) -> bool:
+    told = proxy_engine.get_result(1, action_id, "billing", "agent")["result"]
+    assert "may have run" in told["content"][0]["text"] and told["isError"] is True
+    return told["structuredContent"] == {"status": "UNKNOWN", "action_id": action_id}
+
+
+@pytest.mark.parametrize("who", ["reviewer", "timeout", "restart"])
+async def test_a_call_that_ran_is_not_decided_a_second_time(client, monkeypatch, who):
+    """Regression: put back, it was rejected by the next timeout. Then the check said ok again,
+    and the agent heard that the action did not run."""
+    _upstream()
+    action_id = await _ran(client)
+    events = _events(action_id)
+    _put_back(action_id)
+    shown = (await client.get("/api/pending")).json()[0]
+    assert shown["problem"] == "the audit log shows that it was already approved"
+    if who == "reviewer":
+        refused = await _decide(client, action_id, "REJECTED")
+        assert refused.status_code == 409 and "cannot be decided any more" in refused.json()["detail"]
+        events.append("action.rejection_refused")
+    elif who == "timeout":
+        monkeypatch.setenv("ESCROW_HOLD_TIMEOUT", "0.001")
+        assert proxy_engine.expire_async_holds() == 0
+    else:
+        assert db.reject_stale_pending("Server restarted; action could not be held.") == []
+    assert _events(action_id) == events
+    assert [found["action_id"] for found in db.verify_audit_chain()["changed_actions"]] == [action_id]
+    assert _agent_hears_unknown(action_id)
+
+
+async def test_an_outcome_that_was_cleared_is_not_written_again(client):
+    """Regression: after a restart the log had a second outcome, and the check said ok again."""
+    _upstream()
+    action_id = await _ran(client)
+    events = _events(action_id)
+    _change(action_id, execution_status=None, execution_result=None)
+    assert proxy_engine.close_unfinished() == 0
+    assert _events(action_id) == events
+    assert "does not show the outcome" in db.verify_audit_chain()["changed_actions"][0]["problem"]
+    assert _agent_hears_unknown(action_id)
+
+
+async def test_two_decisions_in_the_log_are_a_problem(client):
+    action_id, _ = await _hold()
+    db.update_action_status(action_id, "REJECTED", "no", resolved_by="rita")
+    row = db.get_action(action_id) or {}
+    assert db.record_problem(row) is None
+    db.insert_audit_log("action.rejected", action_id=action_id, actor="rita", created_at=row["resolved_at"])
+    assert "more than one decision" in (db.record_problem(row) or "")
+
+
+@pytest.mark.parametrize("how", ["entries deleted", "first entry moved", "as if it never happened"])
+async def test_a_call_that_ran_is_not_decided_again_when_the_log_does_not_show_it(client, monkeypatch, how):
+    """Regression: with its entries gone, a call that was put back looked like one that waits, was
+    approved, and ran a second time. The proxy itself knows better."""
+    seen = _upstream()
+    await _ran(client)  # so that the log does not begin with the call
+    action_id = await _ran(client)
+    conn = db.get_conn()
+    conn.execute("DELETE FROM audit_log WHERE action_id = ? AND event_type != 'action.created'", (action_id,))
+    if how == "first entry moved":
+        conn.execute("UPDATE audit_log SET id = id + 1000 WHERE action_id = ?", (action_id,))
+    if how == "as if it never happened":
+        conn.execute("UPDATE sqlite_sequence SET seq = (SELECT MAX(id) FROM audit_log) WHERE name = 'audit_log'")
+    conn.commit()
+    _put_back(action_id)
+    assert db.verify_audit_chain()["ok"] is (how == "as if it never happened")
+    shown = (await client.get("/api/pending")).json()[0]
+    assert shown["problem"] == "the proxy does not hold this call any more"
+    for decision in ("APPROVED", "REJECTED"):
+        refused = await _decide(client, action_id, decision)
+        assert refused.status_code == 409 and "cannot be decided any more" in refused.json()["detail"]
+    monkeypatch.setenv("ESCROW_HOLD_TIMEOUT", "0.001")
+    assert proxy_engine.expire_async_holds() == 0
+    _change(action_id, hold_mode="wait")
+    assert proxy_engine.withdraw_cancelled("billing", None, 1, None) is True  # nothing for the upstream
+    assert _agent_hears_unknown(action_id)
+    assert _events(action_id) == ["action.created", "action.approval_refused", "action.rejection_refused"]
+    assert len(seen) == 2
+
+
+async def test_a_decision_that_could_not_be_stored_can_be_taken_again(client, monkeypatch):
+    seen = _upstream()
+    action_id, _ = await _hold()
+    with monkeypatch.context() as broken:
+        broken.setattr(db, "_audit_digest", lambda *a: 1 / 0)
+        with pytest.raises(ZeroDivisionError):
+            await _decide(client, action_id)
+    assert (await client.get("/api/pending")).json()[0]["problem"] is None
+    assert (await _decide(client, action_id)).status_code == 200
+    await _outcome(action_id)
+    assert len(seen) == 1
+
+
+@pytest.mark.parametrize("status, outcome", [("REJECTED", None), ("REJECTED", "UNKNOWN"), ("PENDING", "UNKNOWN")])
+async def test_the_agent_never_hears_that_a_call_did_not_run_when_it_did(client, status, outcome):
+    """Regression: with UNKNOWN as its outcome, a call that ran was "rejected, did not run" for the agent."""
+    _upstream()
+    action_id = await _ran(client)
+    _change(action_id, status=status, execution_status=outcome)
+    assert _agent_hears_unknown(action_id)
+
+
 async def test_an_entry_forged_without_the_key_does_not_count(client, monkeypatch):
     action_id, _ = await _hold()
     changed = {**(db.get_action(action_id) or {}), "raw_arguments": json.dumps({**PAYMENT, "amount": 2500})}
@@ -298,16 +415,31 @@ async def test_missing_newest_entries_are_found_also_after_new_ones_follow(clien
     assert (found["ok"], found["first_bad_id"]) == (False, 4)
 
 
-async def test_an_entry_without_a_hash_is_only_accepted_before_the_first_hashed_one(client):
+async def test_an_entry_without_a_hash_is_reported_wherever_it_is(client):
+    """Regression: with every hash emptied the check said ok, as if all entries were from a
+    version that made no hashes."""
+    for _ in range(2):
+        db.insert_audit_log("test.event")
     conn = db.get_conn()
-    old = "INSERT INTO audit_log (event_type, actor, created_at) VALUES ('action.approved', 'rita', '2026-01-01')"
-    conn.execute(old)
+    conn.execute("UPDATE audit_log SET hash = NULL, prev_hash = NULL")
     conn.commit()
+    found = db.verify_audit_chain()
+    assert (found["ok"], found["checked"], found["first_bad_id"]) == (False, 0, 1)
     db.insert_audit_log("test.event")
-    assert db.verify_audit_chain()["ok"] is True
-    conn.execute(old)
-    conn.commit()
-    assert db.verify_audit_chain()["first_bad_id"] == 3
+    assert db.verify_audit_chain()["first_bad_id"] == 1
+
+
+async def test_the_start_says_when_the_log_was_written_with_another_key(client, monkeypatch, caplog):
+    monkeypatch.setattr(logs, "_configured", True)  # setting up the log would take caplog's handler away
+
+    async def warned() -> bool:
+        caplog.clear()
+        async with main.lifespan(app):
+            return "audit.other_key" in caplog.text
+
+    assert not await warned()
+    monkeypatch.setenv("ESCROW_AUDIT_KEY", "another-key-altogether")
+    assert await warned()
 
 
 def test_two_programs_can_write_to_the_log_at_the_same_time(client):
@@ -378,6 +510,125 @@ async def test_failed_is_only_said_when_the_call_cannot_have_run(client, answer,
     assert (db.get_action(action_id) or {})["execution_status"] == status
     assert ("Do not retry blindly" in told["message"]) == (status == "UNKNOWN")
     assert _events(action_id)[-1] == ("action.execution_unknown" if status == "UNKNOWN" else "action.execution_failed")
+
+
+@pytest.mark.parametrize("header", ["mcp-session-id", "mcp-protocol-version"])
+async def test_a_request_that_cannot_be_made_was_not_sent(client, header):
+    """Regression: with text in a header that is not allowed there, the record said it may have run."""
+    seen = _upstream()
+    action_id, task = await _hold("wait", forward_headers={header: "caf\u00e9"})
+    await _decide(client, action_id)
+    assert "Nothing was forwarded" in (await task)["error"]["message"]
+    assert (db.get_action(action_id) or {})["execution_status"] == "FAILED" and seen == []
+
+
+@pytest.fixture
+def other_program(client, monkeypatch):
+    """Another program: with "BEGIN IMMEDIATE" it holds the database, and nothing can be written."""
+    monkeypatch.setattr(proxy_engine, "_STORE_AGAIN_SECONDS", 0.05)
+    db.get_conn().execute("PRAGMA busy_timeout = 1000")
+    with closing(sqlite3.connect(db.DB_PATH)) as conn:
+        yield conn
+
+
+@pytest.mark.parametrize("agent_leaves", [False, True])
+async def test_the_answer_of_a_tool_is_kept_until_the_database_can_be_written(client, other_program, agent_leaves):
+    """Regression: the tool had run, and the agent got an error instead of its answer."""
+
+    def answer(request):
+        other_program.execute("BEGIN IMMEDIATE")
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"content": []}})
+
+    _upstream(answer)
+    action_id, task = await _hold("wait")
+    await _decide(client, action_id)
+    await asyncio.sleep(0.3)
+    assert not task.done() and (db.get_action(action_id) or {})["execution_status"] is None
+    if agent_leaves:
+        task.cancel()
+        await asyncio.wait([task])
+    other_program.rollback()
+    assert (await _outcome(action_id))["execution_status"] == "SUCCEEDED"
+    detail = db.get_audit_log(event_type="action.executed")[0]["detail"]
+    assert detail.get("result_delivered") is (False if agent_leaves else None)
+    assert agent_leaves or "result" in await task
+    assert db.verify_audit_chain()["ok"] is True
+
+
+async def test_other_requests_go_on_while_outcomes_wait_for_the_database(client, other_program):
+    """Regression: every attempt to store one kept the whole proxy waiting for the database."""
+
+    def answer(request):
+        if not other_program.in_transaction:
+            other_program.execute("BEGIN IMMEDIATE")
+        return httpx.Response(200, json={"jsonrpc": "2.0", "id": 1, "result": {"content": []}})
+
+    _upstream(answer)
+    reads = [asyncio.create_task(process_mcp_call(_call({"id": n}, "get_user"))) for n in range(5)]
+    begin, longest = time.perf_counter(), 0.0
+    while time.perf_counter() - begin < 1:
+        before = time.perf_counter()
+        await asyncio.sleep(0.005)
+        longest = max(longest, time.perf_counter() - before)
+    assert longest < 0.5 and not any(task.done() for task in reads)
+    other_program.rollback()
+    assert all("result" in answer for answer in await asyncio.gather(*reads))
+    assert len(db.get_audit_log(event_type="action.executed")) == 5
+
+
+@pytest.mark.parametrize("end, event", [("timeout", "action.timeout"), ("agent leaves", "action.cancelled")])
+async def test_a_hold_that_ends_while_the_database_is_held_leaves_no_call_behind(client, other_program, end, event):
+    """Regression: the call stayed on the page. A reviewer could approve it, and it was never sent."""
+    seen = _upstream()
+    action_id, task = await _hold("wait", timeout=0.8 if end == "timeout" else 60)
+    other_program.execute("BEGIN IMMEDIATE")
+    if end == "agent leaves":
+        task.cancel()
+        await asyncio.wait([task])
+        assert db.is_waiting(action_id) is False
+    await asyncio.sleep(1)
+    assert (db.get_action(action_id) or {})["status"] == "PENDING"
+    other_program.rollback()
+    for _ in range(300):
+        if (db.get_action(action_id) or {})["status"] != "PENDING":
+            break
+        await asyncio.sleep(0.01)
+    assert _events(action_id) == ["action.created", event]
+    assert (await _decide(client, action_id)).status_code == 404 and seen == []
+    if end == "timeout":
+        assert "not approved by human in time" in (await task)["error"]["message"]
+    assert db.verify_audit_chain()["ok"] is True
+
+
+async def test_a_call_that_its_agent_left_cannot_be_approved_before_that_is_stored(client, other_program, monkeypatch):
+    seen = _upstream()
+    action_id, task = await _hold("wait")
+    later: list = []
+    monkeypatch.setattr(proxy_engine, "schedule", later.append)
+    other_program.execute("BEGIN IMMEDIATE")
+    task.cancel()
+    await asyncio.wait([task])
+    other_program.rollback()
+    refused = await _decide(client, action_id)
+    assert refused.status_code == 409 and "does not hold this call any more" in refused.json()["detail"]
+    while later:
+        await later.pop(0)
+    assert _events(action_id) == ["action.created", "action.approval_refused", "action.cancelled"] and seen == []
+
+
+async def test_the_history_has_the_beginning_of_a_long_answer(client):
+    _upstream()
+    action_id = await _ran(client)
+
+    async def in_the_history(answer: str | None) -> str | None:
+        _change(action_id, execution_result=answer)
+        (row,) = (await client.get("/api/history")).json()
+        assert not {"rpc_payload", "session_id"} & row.keys() and row["execution_status"] == "SUCCEEDED"
+        return row["execution_result"]
+
+    assert await in_the_history("done \u2713") == "done \u2713"
+    assert await in_the_history("\U0001f600" * 30_000) == "\U0001f600" * 20_000 + "…[truncated]"
+    assert await in_the_history(None) is None
 
 
 async def test_a_call_cut_off_by_a_kill_is_unknown_after_the_next_start(client, monkeypatch):

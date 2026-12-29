@@ -10,9 +10,13 @@ ESCROW_MODE
 from __future__ import annotations
 
 import ipaddress
+import logging
 import math
 import os
+import re
 from pathlib import Path
+
+import httpx
 
 
 def _value(name: str, default: str) -> str:
@@ -42,6 +46,11 @@ def _seconds(name: str) -> float:
 def hold_timeout() -> float:
     """Seconds an action waits for a human before it is auto-rejected."""
     return _seconds("ESCROW_HOLD_TIMEOUT")
+
+
+def upstream_url() -> str:
+    """The MCP server that approved calls are sent to.  Empty when there is none."""
+    return _value("MCP_UPSTREAM_URL", "")
 
 
 def upstream_timeout() -> float:
@@ -165,6 +174,12 @@ def public_authority() -> str:
     return os.environ.get("ESCROW_PUBLIC_AUTHORITY", "").strip().lower()
 
 
+def log_level() -> str:
+    """How much is logged: a level as Python names them."""
+    level = _value("ESCROW_LOG_LEVEL", "info").lower()
+    return (level if level in _CHOICES["ESCROW_LOG_LEVEL"] else "info").upper()
+
+
 def heartbeat_seconds() -> float:
     return max(1.0, _seconds("ESCROW_HEARTBEAT_SECONDS"))
 
@@ -193,6 +208,7 @@ _CHOICES = {
     "ESCROW_AUTO_APPROVE": AUTO_APPROVE_MODES,
     "ESCROW_REJECTION_STYLE": REJECTION_STYLES,
     "ESCROW_AGENT_SIGNATURES": AGENT_SIGNATURE_MODES,
+    "ESCROW_LOG_LEVEL": ("info", *(n.lower() for n in logging.getLevelNamesMapping() if n not in ("INFO", "NOTSET"))),
 }
 
 
@@ -210,6 +226,27 @@ def _check_values() -> None:
             usable = False
         if not usable:
             raise ConfigError(f"Refusing to start: {name} must be a number of seconds above 0, not {value!r}.")
+    # The addresses are not repeated: one can have a password in it.
+    if upstream_url() and not _is_web_address(upstream_url()):
+        raise ConfigError(
+            "Refusing to start: MCP_UPSTREAM_URL must be a whole address, such as https://mcp.example.com/mcp."
+        )
+    if public_authority() and not _HOST_AND_PORT.fullmatch(public_authority()):
+        raise ConfigError(
+            "Refusing to start: ESCROW_PUBLIC_AUTHORITY must be the host alone, or host:port, such as "
+            "escrow.example.com. With https:// or a path in it no signature could ever fit."
+        )
+
+
+_HOST_AND_PORT = re.compile(r"([a-z0-9._-]+|\[[0-9a-f:.]+\])(:\d{1,5})?")
+
+
+def _is_web_address(text: str) -> bool:
+    try:
+        url = httpx.URL(text)
+    except httpx.InvalidURL:
+        return False
+    return url.scheme in ("http", "https") and bool(url.host) and (url.port is None or 0 < url.port < 65536)
 
 
 def refuse_open_access(host: str) -> None:
@@ -262,7 +299,7 @@ def validate_startup() -> None:
         problems.append("no API keys configured (set ESCROW_KEYS or ESCROW_API_KEY)")
     if any(auth.EXAMPLE_KEY in key for key in keys):
         problems.append("an API key is still the published example from .env.example")
-    if not os.environ.get("MCP_UPSTREAM_URL"):
+    if not upstream_url():
         problems.append("MCP_UPSTREAM_URL is not set, so approved actions could not run")
     if problems:
         raise ConfigError(

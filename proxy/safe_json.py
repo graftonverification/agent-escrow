@@ -151,6 +151,41 @@ def clean(value: Any, _depth: int = 1) -> Any:
     return value
 
 
+# Python calls these printable, but a page shows nothing for them.
+_SHOWS_NOTHING = re.compile(
+    "[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180d\u180f\u2800\u3164\ufe00-\ufe0f\uffa0"
+    "\U00013441\U00013442\U00016fe4\U0001d159\U000e0100-\U000e01ef]"
+)
+
+
+# What `as_text` still writes with line breaks.
+_MAX_INDENTED_CHARS = 20_000
+_MAX_INDENTED_DEPTH = 10
+
+
+def visible(text: str) -> str:
+    """`text` with every character written out that a page hides, or that changes what is around it.
+
+    Such a character (\\u200b takes no space, \\u202e turns the text after it around) would let an
+    agent show the reviewer one account number and send another.
+    """
+    hidden = {c for c in set(text) if c != "\n" and (not c.isprintable() or _SHOWS_NOTHING.match(c))}
+    return text.translate({ord(c): json.dumps(c)[1:-1] for c in hidden})
+
+
+def as_text(value: Any) -> str:
+    """`value` as the JSON that is sent, for a reviewer to read.
+
+    Written here and not by the page: a browser that reads the number 90071992547409931 has
+    90071992547409940 afterwards.  Something long or deeply nested gets no line breaks: with a new
+    line for every item, and spaces for every level, 4 MB would become 400 MB.
+    """
+    text = json.dumps(value, ensure_ascii=False)
+    if len(text) <= _MAX_INDENTED_CHARS and not too_deep(value, _MAX_INDENTED_DEPTH):
+        text = json.dumps(value, ensure_ascii=False, indent=2)
+    return visible(text)
+
+
 def arguments_digest(arguments: Any) -> str:
     """SHA-256 of a call's arguments as canonical JSON.  Whoever checks a receipt computes the same.
 

@@ -1,11 +1,12 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { commandFor, stillSelected, type KeyPress } from './keys'
+import { canApprove, commandFor, stillSelected, type KeyPress } from './keys'
 
 const press = (key: string, more: Partial<KeyPress> = {}): KeyPress => ({
   key, ctrlKey: false, metaKey: false, altKey: false, repeat: false, target: { tagName: 'BODY' }, ...more,
 })
-const waiting = ['act_1', 'act_2', 'act_3']
+const calls = (...ids: string[]) => ids.map(id => ({ id }))
+const waiting = calls('act_1', 'act_2', 'act_3')
 
 test('J approves and K rejects the selected call', () => {
   assert.deepEqual(commandFor(press('j'), waiting, 'act_2'), { kind: 'approve', id: 'act_2' })
@@ -20,12 +21,22 @@ test('J and K do nothing while no call is selected', () => {
 
 test('a call that disappears takes the selection with it', () => {
   // act_2 timed out: act_3 is in its place now, and nobody selected act_3.
-  assert.equal(stillSelected('act_2', ['act_1', 'act_3']), null)
-  assert.equal(commandFor(press('j'), ['act_1', 'act_3'], 'act_2'), null)
+  assert.equal(stillSelected('act_2', calls('act_1', 'act_3')), null)
+  assert.equal(commandFor(press('j'), calls('act_1', 'act_3'), 'act_2'), null)
 })
 
 test('a call above the selected one disappears: the selection stays on its call', () => {
-  assert.deepEqual(commandFor(press('j'), ['act_2', 'act_3'], 'act_2'), { kind: 'approve', id: 'act_2' })
+  assert.deepEqual(commandFor(press('j'), calls('act_2', 'act_3'), 'act_2'), { kind: 'approve', id: 'act_2' })
+})
+
+test('J does not approve a call whose button is off', () => {
+  assert.equal(canApprove({ shown: { arguments: '{}' }, problem: null }), true)
+  assert.equal(canApprove({ shown: { arguments: '{}' }, problem: 'the call was changed after it was held' }), false)
+  assert.equal(canApprove({}), false)   // an older proxy does not say what would be sent
+  const marked = [{ id: 'act_1' }, { id: 'act_2', blocked: true }]
+  assert.equal(commandFor(press('j'), marked, 'act_2'), null)
+  assert.deepEqual(commandFor(press('k'), marked, 'act_2'), { kind: 'reject', id: 'act_2' })
+  assert.deepEqual(commandFor(press('j'), marked, 'act_1'), { kind: 'approve', id: 'act_1' })
 })
 
 test('shortcuts of the browser are left alone', () => {

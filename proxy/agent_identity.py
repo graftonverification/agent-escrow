@@ -237,6 +237,16 @@ def revoke(keyid: str, reason: str, actor: str = "cli", ip_address: str | None =
         )
 
 
+def _check_audit_key() -> None:
+    """An entry written here with another key than the proxy's, or with none, would break its log."""
+    db.ensure_db()
+    if not db.audit_key_fits():
+        raise IdentityError(
+            "nothing was changed: the newest entry of the audit log does not fit ESCROW_AUDIT_KEY. "
+            "Set the value the proxy has, and try again"
+        )
+
+
 def main(argv: list[str]) -> int:
     usage = (
         "usage: python -m proxy.agent_identity keygen PATH --label LABEL\n"
@@ -247,6 +257,7 @@ def main(argv: list[str]) -> int:
     try:
         if len(argv) == 4 and argv[0] in ("keygen", "add") and argv[2] == "--label":
             _checked_label(argv[3])  # before a key pair is made for it
+            _check_audit_key()
             if argv[0] == "keygen":
                 path = Path(argv[1])
                 checkpoint.keygen(path)
@@ -269,6 +280,7 @@ def main(argv: list[str]) -> int:
                 sys.stdout.write(f"{row['keyid']}  {row['label']}  registered {row['created_at']}  {state}\n")
             return 0
         if len(argv) == 4 and argv[0] == "revoke" and argv[2] == "--reason":
+            _check_audit_key()
             revoke(argv[1], argv[3])
             sys.stdout.write(f"revoked      {argv[1]}\n")
             return 0

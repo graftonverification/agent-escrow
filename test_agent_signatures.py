@@ -341,6 +341,26 @@ def test_the_command_line_says_when_no_agent_has_the_label(client, tmp_path, cap
     assert capsys.readouterr().err == ""
 
 
+def test_the_command_line_does_not_break_the_log_of_a_proxy_with_another_audit_key(
+    client, agent, tmp_path, monkeypatch, capsys
+):
+    """Regression: run without the proxy's ESCROW_AUDIT_KEY it wrote an entry that did not fit,
+    and the check of the whole log failed from there on."""
+    entries = len(db.get_audit_log(limit=100))
+    monkeypatch.setenv("ESCROW_AUDIT_KEY", "not-the-key-of-the-proxy")
+    for command in (
+        ["keygen", str(tmp_path / "new.key"), "--label", "billing"],
+        ["add", str(tmp_path / "billing.key.pub"), "--label", "billing"],
+        ["revoke", agent[1], "--reason", "laptop lost"],
+    ):
+        assert agent_identity.main(command) == 1
+        assert "does not fit ESCROW_AUDIT_KEY" in capsys.readouterr().err
+    assert not (tmp_path / "new.key").exists() and len(db.get_audit_log(limit=100)) == entries
+    monkeypatch.delenv("ESCROW_AUDIT_KEY")
+    assert db.verify_audit_chain()["ok"] is True
+    assert agent_identity.main(["revoke", agent[1], "--reason", "laptop lost"]) == 0
+
+
 def test_the_command_line_registers_lists_and_revokes(client, tmp_path, capsys):
     key = tmp_path / "bot.key"
     assert agent_identity.main(["keygen", str(key), "--label", "billing"]) == 0

@@ -18,7 +18,7 @@ _VALID_ROLES = ("agent", "viewer", "approver", "admin")
 SIGNING_LABEL = re.compile(r"[A-Za-z0-9_.-]{1,64}")
 # Part of every key in .env.example, so everybody knows them.
 EXAMPLE_KEY = "CHANGE_ME"
-_SHORT_KEY = 16
+SHORT_KEY = 16
 
 # EventSource can't send headers, so the SSE stream is the only endpoint that
 # accepts the key as ?api_key=.  Everywhere else a key in the URL is ignored,
@@ -73,6 +73,8 @@ def key_mistakes() -> list[str]:
             mistakes.append(f"{name} has a role that is not one of {', '.join(_VALID_ROLES)}")
         elif label.lower() in db.NOT_A_REVIEWER:
             mistakes.append(f"{name} has a label that the record uses for 'no reviewer' (system or unknown)")
+        elif re.search(rf":\s*({'|'.join(_VALID_ROLES)})\s*:", key):
+            mistakes.append(f"{name} has another entry inside its key: only | separates entries")
         elif key in seen:
             mistakes.append(f"{name} has the same key as entry {seen[key]}")
         elif signing and role == "agent" and not SIGNING_LABEL.fullmatch(label):
@@ -85,8 +87,17 @@ def key_mistakes() -> list[str]:
 
 
 def short_keys() -> list[str]:
-    """Labels whose key is short enough to guess."""
-    return sorted(info.label for key, info in load_keys().items() if len(key) < _SHORT_KEY)
+    """Which keys are short enough to guess.  By number only, as in `key_mistakes`: with label
+    and key swapped, what looks like the label is the key."""
+    entries = [e.strip().split(":", 2) for e in os.environ.get("ESCROW_KEYS", "").split("|") if e.strip()]
+    short = [
+        f"entry {number} of ESCROW_KEYS"
+        for number, entry in enumerate(entries, 1)
+        if len(entry[-1].strip()) < SHORT_KEY
+    ]
+    if 0 < len(os.environ.get("ESCROW_API_KEY", "").strip()) < SHORT_KEY:
+        short.append("ESCROW_API_KEY")
+    return short
 
 
 def _lookup(keys: dict[str, _KeyInfo], token: str) -> _KeyInfo | None:
