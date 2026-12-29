@@ -14,12 +14,13 @@ AgentEscrow is a **security product**: it holds risky AI-agent tool calls until 
   If `make check` fails, fix it. Don't skip, weaken or delete a test to make it pass.
 - **Every bug fix gets a regression test. Every feature gets tests**, including one for the failure or unauthorized path.
 - When behaviour or config changes, update `README.md`, `DEPLOY.md` and `.env.example` in the same PR.
+- **Tests and trials stay on this computer.** `conftest.py` refuses every connection to another computer and fails the test that tried. It cannot watch a server you start yourself: a made-up `PAGERDUTY_ROUTING_KEY` still sends to the real PagerDuty. Before you start one with alerts on, point `PAGERDUTY_EVENTS_URL`, `SLACK_WEBHOOK_URL` and `NOTIFICATION_WEBHOOK_URL` at a local address (`scripts/fake_upstream.py` accepts events at `/alerts`).
 
 ## Invariants — never break these
 
 Each one is covered by tests in `test_audit_fixes.py`, `test_hold_modes.py`, `test_argument_rules.py`, `test_unstorable_input.py` and `test_e2e.py`. If a change makes one fail, the change is wrong, not the test.
 
-1. **Listen before showing.** In `proxy/proxy_engine.py` the waiter is registered in `EXECUTION_WAITERS` *before* the action is inserted, broadcast or notified. Nothing slow (HTTP calls, notifications) may run between holding an action and waiting on it. Notifications go through `notifications.schedule(...)` (background), never `await`ed inline.
+1. **Listen before showing.** In `proxy/proxy_engine.py` the waiter is registered in `EXECUTION_WAITERS` *before* the action is inserted, broadcast or notified. Nothing slow (HTTP calls, notifications) may run between holding an action and waiting on it. Notifications go through `notifications.schedule(...)` (background), never `await`ed inline. Every way a held call can end sends `notify_action_resolved`, or its alert stays open (`test_alerts.py`).
 2. **The database decides.** `db.update_action_status(...)` only changes a `PENDING` row and returns whether it did; the waiting request reads the final status from the database. Never trust in-memory state alone for a decision.
 3. **Never forward caller credentials upstream.** The agent's `Authorization` / `X-Api-Key` is an *escrow* key. Upstream auth comes only from `MCP_UPSTREAM_TOKEN` (`proxy/forwarder.py`).
 4. **Only allowlisted methods pass through unescrowed.** `PASSTHROUGH_METHODS` in `proxy/main.py`. Anything that can change state must go through `tools/call` escrow. Don't add a method to the allowlist unless the MCP spec defines it as read-only.

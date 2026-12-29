@@ -60,7 +60,8 @@ class Stack:
         self.proxy: subprocess.Popen | None = None
 
     def _env(self, **extra) -> dict:
-        env = {k: v for k, v in os.environ.items() if not k.startswith(("ESCROW_", "MCP_", "SLACK_", "PAGERDUTY_"))}
+        own = ("ESCROW_", "MCP_", "SLACK_", "PAGERDUTY_", "NOTIFICATION_")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(own)}
         env.update(
             ESCROW_MODE="production",
             ESCROW_KEYS=KEYS,
@@ -70,6 +71,8 @@ class Stack:
             MCP_UPSTREAM_TOKEN="upstream-token",
             DB_PATH=str(self.db),
             FAKE_UPSTREAM_PORT=str(self.up_port),
+            # conftest.py cannot watch another process: no alert of this one can leave the computer.
+            PAGERDUTY_EVENTS_URL=f"{self.upstream_url}/alerts",
         )
         env.update(extra)
         return env
@@ -319,6 +322,40 @@ def test_sse_client_disconnect_withdraws_action(stack):
     row = next(x for x in stack.api("GET", "/api/history?limit=5", "k-viewer").json() if x["id"] == action["id"])
     assert row["status"] == "REJECTED" and "disconnected" in row["rejection_reason"]
     assert stack.api("GET", "/api/pending", "k-viewer").json() == []
+
+
+def _alerts(stack: Stack, action_id: str, wanted: list[str]) -> None:
+    """Wait until the stand-in for PagerDuty has these events for the action, in this order."""
+    seen: list = []
+    for _ in range(200):
+        sent = httpx.get(f"{stack.upstream_url}/_alerts").json()
+        seen = [event["event_action"] for event in sent if event["dedup_key"] == action_id]
+        if seen == wanted:
+            return
+        time.sleep(0.05)
+    raise AssertionError(f"alert events for {action_id}: {seen}, wanted {wanted}")
+
+
+@pytest.mark.parametrize("how", ["stopped", "killed"])
+def test_a_restart_closes_the_alert_of_a_call_that_was_waiting(tmp_path, how):
+    stack = Stack(tmp_path)
+    try:
+        stack.start_upstream()
+        proxy = stack.start_proxy(PAGERDUTY_ROUTING_KEY="made-up-key")
+        thread, _ = _call_in_background(stack, "delete_user", {"id": 9})
+        action = stack.wait_pending()[0]
+        _alerts(stack, action["id"], ["trigger"])
+        if how == "stopped":
+            stack.stop_proxy()  # closed on the way out, before the process ends
+            _alerts(stack, action["id"], ["trigger", "resolve"])
+        else:
+            proxy.kill()
+            proxy.wait(15)
+        thread.join(15)
+        stack.start_proxy(PAGERDUTY_ROUTING_KEY="made-up-key")
+        _alerts(stack, action["id"], ["trigger", "resolve"])
+    finally:
+        stack.stop()
 
 
 def _history_row(stack: Stack, action_id: str, until=lambda row: True) -> dict:

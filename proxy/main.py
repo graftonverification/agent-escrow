@@ -18,7 +18,7 @@ from .config import classify_tool_call, load_policy, policy_source
 from .events import broadcast
 from .forwarder import end_session, forward_full
 from .logs import log
-from .notifications import notify_agent_signature, schedule
+from .notifications import finish, notify_action_resolved, notify_agent_signature, schedule
 from .proxy_engine import (
     RESULT_TOOL,
     RESULT_TOOL_DEFINITION,
@@ -72,6 +72,7 @@ async def lifespan(app: FastAPI):
     stale = db.reject_stale_pending("Server restarted; action could not be held.")
     for action_id in stale:
         broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
+    schedule(_tell_they_were_lost(stale))
     policy = policy_source()
     db.insert_audit_log(
         "server.started",
@@ -98,6 +99,14 @@ async def lifespan(app: FastAPI):
         await sweeper
     # An approved call that is still running upstream gets its "interrupted" record now.
     await interrupt_running()
+    await finish()
+
+
+async def _tell_they_were_lost(action_ids: list[str]) -> None:
+    """Close the alerts of the calls that were waiting when the server stopped, one by one."""
+    for action_id in action_ids:
+        tool_name = (db.get_action(action_id) or {}).get("tool_name", "")
+        await notify_action_resolved(action_id=action_id, tool_name=tool_name, status="REJECTED", resolved_by="system")
 
 
 async def _sweep_expired_holds(interval: float = 15.0) -> None:

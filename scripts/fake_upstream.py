@@ -90,6 +90,8 @@ _methods: list = []
 # The last few POSTs, newest last, for tests that need one request in particular
 # (a client may send others, even in the background, after the one under test).
 _requests: list[dict] = []
+# PagerDuty events received at /alerts (set PAGERDUTY_EVENTS_URL to it), for tests: GET /_alerts
+_alerts: list[dict] = []
 
 
 def _sse(message: dict, session_id: str) -> Response:
@@ -110,6 +112,17 @@ async def methods():
 @app.get("/_requests")
 async def requests_seen():
     return _requests
+
+
+@app.post("/alerts")
+async def alert(request: Request):
+    _alerts.append(await request.json())
+    return Response(status_code=202)
+
+
+@app.get("/_alerts")
+async def alerts_seen():
+    return _alerts
 
 
 @app.get("/_state")

@@ -11,6 +11,7 @@ from .logs import log
 # Injectable transport for tests — avoids real HTTP.
 _test_transport: Any = None
 
+# Used unless PAGERDUTY_EVENTS_URL names another address (an EU account has its own).
 _PAGERDUTY_URL = "https://events.pagerduty.com/v2/enqueue"
 
 _RISK_EMOJI = {"CRITICAL": "🔴", "HIGH": "🟠", "MEDIUM": "🟡", "LOW": "🟢"}
@@ -20,6 +21,10 @@ _MAX_TEXT = 500
 
 # Background notification tasks (kept so they aren't garbage-collected).
 _tasks: set[asyncio.Task] = set()
+
+# Actions whose alert is being opened right now.  PagerDuty ignores a "resolve" for an alert
+# it does not know yet, so the closing message waits until the opening one is through.
+_opening: dict[str, asyncio.Event] = {}
 
 
 def _slack_escape(text: Any) -> str:
@@ -62,6 +67,13 @@ def schedule(coro) -> asyncio.Task:
     return task
 
 
+async def finish(timeout: float = 3.0) -> None:  # noqa: ASYNC109 (a limit on the whole wait)
+    """Shutdown: give the messages that are on their way a moment.  A closing message that
+    is lost here would leave an alert open for a call nobody can decide any more."""
+    if _tasks:
+        await asyncio.wait(set(_tasks), timeout=timeout)
+
+
 async def notify_action_added(
     *,
     action_id: str,
@@ -72,12 +84,17 @@ async def notify_action_added(
 ) -> None:
     """Send notifications to every configured channel, concurrently."""
     dashboard_url = os.environ.get("DASHBOARD_URL", "http://localhost:4000/ui/")
-    async with _client() as client:
-        await asyncio.gather(
-            _slack(client, action_id, tool_name, risk_level, category, reason, dashboard_url),
-            _webhook(client, "action.held", action_id, tool_name, risk_level, category, reason, dashboard_url),
-            _pagerduty_trigger(client, action_id, tool_name, risk_level, category, reason),
-        )
+    opened = _opening[action_id] = asyncio.Event()
+    try:
+        async with _client() as client:
+            await asyncio.gather(
+                _slack(client, action_id, tool_name, risk_level, category, reason, dashboard_url),
+                _webhook(client, "action.held", action_id, tool_name, risk_level, category, reason, dashboard_url),
+                _pagerduty_trigger(client, action_id, tool_name, risk_level, category, reason),
+            )
+    finally:
+        opened.set()
+        _opening.pop(action_id, None)
 
 
 async def notify_action_resolved(
@@ -87,7 +104,12 @@ async def notify_action_resolved(
     status: str,
     resolved_by: str | None,
 ) -> None:
-    """Close the PagerDuty incident and tell the generic webhook."""
+    """Close the PagerDuty incident and tell the generic webhook.
+
+    Needed however a held call ends: decided, timed out, withdrawn, or lost in a restart.
+    """
+    if action_id in _opening:
+        await _opening[action_id].wait()
     async with _client() as client:
         await asyncio.gather(
             _pagerduty_resolve(client, action_id),
@@ -192,6 +214,10 @@ async def _webhook(client, event, action_id, tool_name, risk_level, category, re
     await _post(client, "webhook", url, payload, action_id)
 
 
+def _pagerduty_url() -> str:
+    return os.environ.get("PAGERDUTY_EVENTS_URL") or _PAGERDUTY_URL
+
+
 async def _pagerduty_trigger(client, action_id, tool_name, risk_level, category, reason):
     routing_key = os.environ.get("PAGERDUTY_ROUTING_KEY")
     if not routing_key:
@@ -213,7 +239,7 @@ async def _pagerduty_trigger(client, action_id, tool_name, risk_level, category,
             },
         },
     }
-    await _post(client, "pagerduty", _PAGERDUTY_URL, payload, action_id)
+    await _post(client, "pagerduty", _pagerduty_url(), payload, action_id)
 
 
 async def _pagerduty_resolve(client, action_id):
@@ -221,4 +247,4 @@ async def _pagerduty_resolve(client, action_id):
     if not routing_key:
         return
     payload = {"routing_key": routing_key, "event_action": "resolve", "dedup_key": action_id}
-    await _post(client, "pagerduty", _PAGERDUTY_URL, payload, action_id)
+    await _post(client, "pagerduty", _pagerduty_url(), payload, action_id)
