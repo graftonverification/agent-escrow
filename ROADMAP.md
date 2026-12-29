@@ -60,7 +60,7 @@ _Last updated: 2026-12-08 (argument rules for secrets, URLs, SQL and commands; `
 ### Found in trials against real MCP servers (2026-12-06)
 
 - [x] **A timeout after the call was sent is "outcome unknown", not "failed".** A 35-second tool behind a JSON-response upstream hit the 30-second `MCP_UPSTREAM_TIMEOUT`, was recorded FAILED and had in fact run. Now `execution_status: UNKNOWN`, audit event `action.execution_unknown`, shown in the dashboard, and the agent is told not to retry blindly.
-  - [ ] A connection that drops after the request was sent (not a timeout) is still recorded FAILED, though the tool may have run.
+  - [x] A connection that drops after the request was sent, a gateway's 502 or 504, and an empty or unreadable answer are `UNKNOWN` too.
 - [x] **Upstream HTTP errors keep their meaning.** 404 for a session reaches the client as 404 ("initialize again"); other errors keep the upstream's JSON-RPC code and message. Other error bodies are never passed on.
   - [ ] A `tools/call` sent without an id (a notification) is answered 200 with an empty result; a real server answers 202 with no body.
 - [x] **No key in the access log.** `/api/events?api_key=` was written by uvicorn's access log. The access log is now off in every start command, and keys are removed from URLs if it is turned on.
@@ -100,7 +100,7 @@ So far everything is verified only by tests and a fake MCP server. Put the proxy
 - [x] **Client timeouts** _(fixed in PR #4: `ESCROW_HOLD_MODE=wait` sends progress heartbeats, `async` answers "held, check back" plus the `escrow_get_result` tool; a live 70 s review passed in both modes. Still to try with Claude Desktop / Claude Code)_.
   - [x] **Async "held" answer and strict output schemas.** _Found with the official MCP SDK client against real servers: for a tool whose `outputSchema` has required fields the client rejected the "held" answer, so the agent never got its `action_id`. Fixed: `async` mode removes `outputSchema` from `tools/list`, and escrow's fields now live in `_meta["agentescrow/action"]` instead of being merged into the tool's `structuredContent`._
 - [x] **A held call the agent gave up on could still be approved and run** _(found in trials against real MCP servers; fixed on `fix/withdraw-held-call-when-agent-is-gone`)_. In `wait` mode a held call is now rejected and audited when the agent disconnects (plain JSON clients too, not only SSE clients) and when the agent sends `notifications/cancelled` for its own call, which is what the official SDK does on a timeout. An approved call that the agent walks away from still gets its outcome recorded, and one cut off by a shutdown is recorded as `UNKNOWN`.
-  - [ ] **A hard kill still leaves no outcome.** If the process is killed outright (`SIGKILL`, power loss) while a tool runs, the action stays APPROVED with no execution record. Writing a "sent upstream" audit row before the call would close this.
+  - [x] **A hard kill leaves an outcome too.** An action that was approved and has no execution record when the proxy starts is recorded as `UNKNOWN`, with an audit entry.
   - [ ] **The Python SDK does not reset its timeout on progress heartbeats**, so with that client a review longer than its read timeout is always withdrawn. Use `async` mode there, or raise the timeout.
 - [ ] **stdio servers.** Most popular MCP servers only speak stdio. Confirm an HTTP bridge (`mcp-proxy` / `supergateway`) works smoothly in front of the upstream (the client side is item 4 below).
 - [x] **Risk levels.** _(Measured on 1,492 tool names from 48 public MCP servers, checked in as `test_data/real_tool_names.json`. Plain reads held in the default mode went from 76% to 28%; tools that are not plain reads passing: 0, pinned by `test_real_tool_names.py`. Executors are HIGH / SYSTEM, deletes are DESTRUCTIVE, money tools are FINANCIAL. Argument rules were done on 2026-12-06 against the same 48 servers, see above.)_
@@ -165,7 +165,7 @@ Agreed with the owner: build these in this order. Items #7/#8, #6 and #10 from t
 
 - **Single instance only.** Held calls wait inside the proxy process; startup rejects anything still pending.
 - **Restarts and key rotation reject pending actions.**
-- **Audit rows are never deleted automatically**; deleting them shows up as a broken chain.
+- **Audit rows are never deleted automatically**; deleting them shows up in `/api/audit/verify`.
 
 ## Done in PR #1 (security audit fixes)
 

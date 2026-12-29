@@ -3,9 +3,10 @@ from __future__ import annotations
 import csv
 import io
 import json
+from collections.abc import Iterable, Iterator
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from fastapi.responses import PlainTextResponse, Response, StreamingResponse
+from fastapi.responses import PlainTextResponse, StreamingResponse
 from pydantic import BaseModel
 
 from . import agent_identity as _agent_identity
@@ -50,27 +51,45 @@ async def resolve_action(req: ResolveRequest, request: Request):
     if not _safe_json.encodable(req.action_id) or not _safe_json.encodable(rejection_reason):
         raise HTTPException(status_code=422, detail="The request holds text that cannot be stored.")
 
-    # The conditional UPDATE (WHERE status='PENDING') is the single point of
-    # truth: exactly one reviewer wins, and the waiting agent reads the
-    # decision from the database.
-    updated = db.update_action_status(req.action_id, req.decision, rejection_reason, resolved_by=resolved_by)
+    client_ip = request.client.host if request.client else None
+    problem = None
+    # One step, so that nothing can change the call between the check and the decision.
+    with db.transaction():
+        waiting = db.get_action(req.action_id)
+        if req.decision == "APPROVED" and waiting and waiting["status"] == "PENDING":
+            problem = db.record_problem(waiting)
+        if problem:
+            db.insert_audit_log(
+                "action.approval_refused",
+                action_id=req.action_id,
+                actor=resolved_by,
+                ip_address=client_ip,
+                detail={"why": problem},
+            )
+        else:
+            # The conditional UPDATE (WHERE status='PENDING') is the single point of
+            # truth: exactly one reviewer wins, and the waiting agent reads the
+            # decision from the database.  It is stored together with its audit entry,
+            # before anything below lets the call go.
+            updated = db.update_action_status(
+                req.action_id, req.decision, rejection_reason, resolved_by=resolved_by, ip_address=client_ip
+            )
+    if problem:
+        log.error("action.approval_refused", extra={"action_id": req.action_id, "why": problem})
+        raise HTTPException(
+            status_code=409, detail=f"{problem[0].upper()}{problem[1:]}. It cannot be approved, only rejected."
+        )
     if not updated:
         raise HTTPException(status_code=404, detail="Action not found or already resolved")
 
     if not resolve_waiter(req.action_id, req.decision, rejection_reason) and req.decision == "APPROVED":
         # Async mode: nobody is waiting, so run the approved call in the background.
-        schedule(execute_approved_async(req.action_id, resolved_by, request.client.host if request.client else None))
+        schedule(execute_approved_async(req.action_id, resolved_by, client_ip))
     broadcast("action_resolved", {"action_id": req.action_id, "status": req.decision})
-
-    event_type = "action.approved" if req.decision == "APPROVED" else "action.rejected"
-    db.insert_audit_log(
-        event_type,
-        action_id=req.action_id,
-        actor=resolved_by,
-        ip_address=request.client.host if request.client else None,
-        detail={"rejection_reason": rejection_reason} if rejection_reason else None,
+    log.info(
+        "action.approved" if req.decision == "APPROVED" else "action.rejected",
+        extra={"action_id": req.action_id, "actor": resolved_by},
     )
-    log.info(event_type, extra={"action_id": req.action_id, "actor": resolved_by})
 
     row = db.get_action(req.action_id) or {}
     schedule(
@@ -214,38 +233,48 @@ def revoke_agent_key(keyid: str, req: AgentKeyRevokeRequest, request: Request):
     return {"keyid": keyid, "revoked": True}
 
 
+_EXPORT_COLUMNS = ["id", "created_at", "event_type", "action_id", "actor", "ip_address", "detail", "prev_hash", "hash"]
+
+
+def _as_csv(pages: Iterable[list[dict]]) -> Iterator[str]:
+    text = io.StringIO()
+    writer = csv.DictWriter(text, fieldnames=_EXPORT_COLUMNS, extrasaction="ignore")
+    writer.writeheader()
+    yield text.getvalue()
+    for page in pages:
+        text.seek(0)
+        text.truncate()
+        for entry in page:
+            if isinstance(entry.get("detail"), dict | list):
+                entry["detail"] = json.dumps(entry["detail"], sort_keys=True)
+            writer.writerow(entry)
+        yield text.getvalue()
+
+
+def _as_jsonl(pages: Iterable[list[dict]]) -> Iterator[str]:
+    for page in pages:
+        yield "".join(json.dumps(entry, default=str) + "\n" for entry in page)
+
+
 @router.get("/api/audit/export", dependencies=[Depends(require_admin)])
 def export_audit(
     format: str = Query("csv", pattern="^(csv|jsonl)$"),
     since: str | None = None,
     until: str | None = None,
-    limit: int = Query(100_000, ge=1, le=100_000),
+    limit: int | None = Query(None, ge=1),
 ):
     """Download the audit log (oldest first) as CSV or JSON Lines, including
-    each row's hash so the export can be checked against the chain."""
+    each row's hash so the export can be checked against the chain.
+
+    Every entry is in it unless you ask for less: `since` and `until` take a UTC time, or a
+    date that then counts as the whole day; `limit` keeps only the newest entries."""
     db.ensure_db()
-    rows = list(reversed(get_audit_log(limit=limit, since=since, until=until)))
-    if format == "jsonl":
-        body = "".join(json.dumps(r, default=str) + "\n" for r in rows)
-        return Response(
-            body.encode("utf-8", "backslashreplace"),
-            media_type="application/x-ndjson",
-            headers={"Content-Disposition": 'attachment; filename="escrow-audit.jsonl"'},
-        )
-    buf = io.StringIO()
-    cols = ["id", "created_at", "event_type", "action_id", "actor", "ip_address", "detail", "prev_hash", "hash"]
-    writer = csv.DictWriter(buf, fieldnames=cols, extrasaction="ignore")
-    writer.writeheader()
-    for r in rows:
-        r = dict(r)
-        if isinstance(r.get("detail"), dict | list):
-            r["detail"] = json.dumps(r["detail"], sort_keys=True)
-        writer.writerow(r)
-    return Response(
+    pages = db.audit_log_pages(since=since, until=until, limit=limit)
+    return StreamingResponse(
         # Escapes, rather than fails on, text that is not valid Unicode.
-        buf.getvalue().encode("utf-8", "backslashreplace"),
-        media_type="text/csv",
-        headers={"Content-Disposition": 'attachment; filename="escrow-audit.csv"'},
+        (text.encode("utf-8", "backslashreplace") for text in (_as_csv if format == "csv" else _as_jsonl)(pages)),
+        media_type="text/csv" if format == "csv" else "application/x-ndjson",
+        headers={"Content-Disposition": f'attachment; filename="escrow-audit.{format}"'},
     )
 
 
@@ -281,29 +310,33 @@ def approval_receipt(action_id: str, request: Request):
     db.ensure_db()
     if _checkpoint.signing_key_path() is None:
         raise HTTPException(status_code=409, detail="No signing key is configured (ESCROW_AUDIT_SIGNING_KEY)")
-    action = db.get_action(action_id)
-    if action is None:
-        raise HTTPException(status_code=404, detail="Action not found")
-    try:
-        signed = _receipt.issue(action)
-    except _receipt.NoReceipt as exc:
-        raise HTTPException(status_code=409, detail=str(exc)) from exc
-    except _receipt.ReceiptError as exc:
-        log.error("receipt.failed", extra={"action_id": action_id, "reason": str(exc)})
-        raise HTTPException(status_code=500, detail="The receipt could not be signed") from exc
-    db.insert_audit_log(
-        "action.receipt_issued",
-        action_id=action_id,
-        actor=getattr(request.state, "key_label", None) or "unknown",
-        ip_address=request.client.host if request.client else None,
-        detail={"arguments_sha256": signed["arguments_sha256"]},
-    )
+    # One step: the call that was checked is the one that is signed, and no receipt leaves
+    # without its audit entry.
+    with db.transaction():
+        action = db.get_action(action_id)
+        if action is None:
+            raise HTTPException(status_code=404, detail="Action not found")
+        try:
+            signed = _receipt.issue(action)
+        except _receipt.NoReceipt as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except _receipt.ReceiptError as exc:
+            log.error("receipt.failed", extra={"action_id": action_id, "reason": str(exc)})
+            raise HTTPException(status_code=500, detail="The receipt could not be signed") from exc
+        db.insert_audit_log(
+            "action.receipt_issued",
+            action_id=action_id,
+            actor=getattr(request.state, "key_label", None) or "unknown",
+            ip_address=request.client.host if request.client else None,
+            detail={"arguments_sha256": signed["arguments_sha256"]},
+        )
     return signed
 
 
 @router.get("/api/audit/verify", dependencies=[Depends(require_admin)])
 def verify_audit():
-    """Recompute the audit hash chain and report the first tampered row."""
+    """Recompute the audit hash chain, and report the first entry that was changed or is
+    missing and every action that no longer says what the log says."""
     db.ensure_db()
     return db.verify_audit_chain()
 

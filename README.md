@@ -88,7 +88,7 @@ See **[DEPLOY.md](DEPLOY.md)** for Docker Compose, HTTPS, Fly.io and the operati
 | `ESCROW_CORS_ORIGINS` | Comma-separated browser origins allowed to call the API (default: same origin; `localhost:3000` in dev) |
 | `ESCROW_POLICY_PATH` | Path to your own policy file. It **replaces** the shipped `proxy/policies.yaml` completely, so start from a copy of that file. Blank: the shipped file. If the named file is missing, unreadable, not a regular file or has any mistake in it, the proxy refuses to start; it never falls back to the shipped file. The path and SHA-256 of the file in use are written to the audit log at startup (`server.started`) |
 | `ESCROW_AUTO_APPROVE` | `verbs` (default): tools on `always_allow`, or whose name reads as a plain read, run without review. `listed`: only tools on `always_allow` do; everything else is held. Use `listed` in production, with your own `always_allow` (the shipped list is an example: see "The shipped lists are examples") |
-| `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access rebuilding it, but the log can then only be checked by someone who holds the secret |
+| `ESCROW_AUDIT_KEY` | Secret for the audit hash chain. Stops someone with database access changing a call and rebuilding the log to match, but the log can then only be checked by someone who holds the secret. Do not change it for a database in use. Without it, production mode logs the warning `audit.no_key` |
 | `ESCROW_AGENT_SIGNATURES` | `off` (default), `warn` or `required`: whether each agent must sign every request with its own key. See [Agent signatures](#agent-signatures) |
 | `ESCROW_PUBLIC_AUTHORITY` | The host (and port) agents call, if a proxy in front rewrites the `Host` header. Used when checking agent signatures |
 | `ESCROW_AUDIT_SIGNING_KEY` | Path to an Ed25519 private key for signed audit checkpoints and approval receipts, which an outsider can check with the public key |
@@ -224,8 +224,8 @@ Commented examples in the file cover auto-approving read-only SQL, sensitive tab
 | `GET` | `/api/history?limit=20` | viewer | Resolved actions, with execution outcome (`execution_status`: `SUCCEEDED`, `FAILED` or `UNKNOWN`) |
 | `GET` | `/api/events` | viewer | Server-Sent Events: `action_added`, `action_resolved` |
 | `GET` | `/api/audit` | viewer | Audit log (filter by `action_id`, `event_type`) |
-| `GET` | `/api/audit/export?format=csv\|jsonl&since=&until=` | admin | Download the audit log with hashes |
-| `GET` | `/api/audit/verify` | admin | Recompute the audit hash chain |
+| `GET` | `/api/audit/export?format=csv\|jsonl&since=&until=&limit=` | admin | Download the audit log with hashes, oldest first: all of it, unless you ask for less. Times are UTC; `until=2026-12-31` includes that day; `limit` keeps the newest entries |
+| `GET` | `/api/audit/verify` | admin | Check the audit log, and every stored call against it |
 | `GET` | `/api/audit/checkpoint` | admin | Signed checkpoint of the audit log (needs `ESCROW_AUDIT_SIGNING_KEY`) |
 | `GET` | `/api/agent-identity` | viewer | Agent signature mode, registered signing keys (no key material) and the latest failed checks |
 | `POST` | `/api/agent-keys` | admin | Register an agent's public signing key: `{"agent": label, "public_key": PEM}`. A private key is refused |
@@ -281,7 +281,17 @@ Use `async` when your client's request timeout is shorter than your reviewers' t
 
 ## Upstream errors and unknown outcomes
 
-- **Outcome unknown.** If an approved call is sent upstream and no answer comes within `MCP_UPSTREAM_TIMEOUT`, nobody knows whether it ran. A slow refund may have gone through. It is recorded as `execution_status: UNKNOWN` (audit event `action.execution_unknown`, metric `escrow_executions_total{result="UNKNOWN"}`), not `FAILED`, and the dashboard shows "sent, outcome unknown". The agent gets error `-32001` whose message says the outcome is unknown and not to retry blindly; for a held call `error.data` is `{"escrow_execution": "UNKNOWN", "action_id": …}`. In `async` mode `escrow_get_result` reports `execution: "UNKNOWN"`. The proxy never sends the call again by itself. A call that could not be sent at all (no connection) is `FAILED`.
+- **Outcome unknown.** If an approved call is sent upstream and no usable answer comes back, nobody knows whether it ran. A slow refund may have gone through. It is recorded as `execution_status: UNKNOWN` (audit event `action.execution_unknown`, metric `escrow_executions_total{result="UNKNOWN"}`), not `FAILED`, and the dashboard shows "sent, outcome unknown". The agent gets an error whose message says the outcome is unknown and not to retry blindly:
+
+  | What happened | Code |
+  |---|---|
+  | No answer within `MCP_UPSTREAM_TIMEOUT` | `-32001` |
+  | HTTP 502 or 504 from a gateway in between | `-32002` |
+  | The connection broke after it was made | `-32003` |
+  | An empty answer (HTTP 202), or one that is not a JSON-RPC response | `-32004` |
+
+  For a held call `error.data` is `{"escrow_execution": "UNKNOWN", "action_id": …}`. In `async` mode `escrow_get_result` reports `execution: "UNKNOWN"`. The proxy never sends the call again by itself. `FAILED` is only used when the upstream itself reports an error, or when nothing was sent (no connection).
+- **The proxy was stopped while a call ran.** The action becomes `UNKNOWN` too, with an `action.execution_interrupted` audit entry: at once on a normal shutdown, at the next start if the process was killed.
 - **Session gone.** When the upstream answers a request that carries `Mcp-Session-Id` with HTTP 404, the client gets HTTP 404 too, so it knows to initialize again.
 - **Other upstream HTTP errors** come back as a JSON-RPC error in an HTTP 200 answer. If the upstream sent a JSON-RPC error, its `code` and `message` are kept (the message is cut to 500 characters); otherwise the error is `-32002 Upstream HTTP error: <status>`. Upstream error bodies that are not JSON-RPC errors are never passed on.
 - **Ending a session.** `DELETE /mcp` with `Mcp-Session-Id` is forwarded so a stateful upstream can free the session. Only the session headers and `MCP_UPSTREAM_TOKEN` go upstream. The answer is the upstream's status with no body: 2xx, 404 (no such session) or 405 (the upstream does not let clients end sessions); anything else is 502, and a timeout is 504. With `ESCROW_AGENT_SIGNATURES=required` the DELETE must be signed like any other request; the signer forwards only POST today, so through it sessions end by the upstream's own timeout.
@@ -319,7 +329,28 @@ An agent chooses its own request body, and two things the proxy keeps are writte
 
 ## Audit log
 
-Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method, ended session and execution outcome (including "outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`), so editing or deleting a row is detected by `/api/audit/verify`. Without `ESCROW_AUDIT_KEY` the chain still detects edits, but someone with database access could rebuild it.
+Every hold, decision, timeout, withdrawal by the agent, auto-approved call, forwarded read, refused method, ended session and execution outcome (including "outcome unknown") is written to `audit_log`. Rows are hash-chained (HMAC-SHA256 with `ESCROW_AUDIT_KEY`). A hold, a decision or an outcome is stored in one step with its entry: if the entry cannot be written, the call is not held, not approved and not let go.
+
+`GET /api/audit/verify` checks the log and answers, for example:
+
+```json
+{"ok": false, "checked": 812, "first_bad_id": null, "actions_not_covered": 0,
+ "changed_actions": [{"action_id": "act_…", "problem": "the call was changed after it was held"}]}
+```
+
+- `first_bad_id`: the first entry that was changed, slipped in or is missing, also if it was the newest one.
+- `changed_actions`: stored calls that no longer say what the log says about them. See the next section.
+- `actions_not_covered`: calls held by an earlier version, which kept nothing to compare them with.
+
+**Set `ESCROW_AUDIT_KEY`, and never change it for a database in use.** Without it the checks still find a plain edit, but someone who can write to the database can change a call and rebuild the log to match. With a different key the older entries no longer check out. Two things leave no trace inside the database at all: an older copy of the whole file put in its place, and the newest entries deleted by someone who also resets SQLite's own counter. A signed checkpoint kept outside (below) shows both.
+
+### If someone changes a stored call
+
+Held calls are kept in an ordinary database table. The audit entry written when a call is held (`action.created`) therefore has a fingerprint of everything stored with it: the tool, the arguments, the agent, the request that will be sent. The proxy compares the stored call, its decision and its outcome with the log before it relies on them:
+
+- **While it waits.** The dashboard marks a call that was changed. Approving it answers HTTP 409 and writes `action.approval_refused`; it can still be rejected.
+- **Before it is sent.** An approved call is compared once more. If it was changed, or the log shows no approval, it is not sent (`action.not_sent`).
+- **Before a receipt is signed.** No receipt for a call or an approval that is not the one in the log (HTTP 409).
 
 ### Signed checkpoints
 
@@ -347,7 +378,7 @@ python -m proxy.receipt verify receipt.json --pubkey audit-signing.key.pub --arg
 
 - It names the action, the tool, the risk level, the agent's key label, the reviewer's key label and the times. It is signed with the same key as checkpoints.
 - **The arguments are not in it, only their SHA-256.** The receiver computes the same hash over the arguments it was sent (`--arguments`) and so confirms they are the ones that were approved. A receipt for a $250 payment does not verify against a $2,500 one.
-- Only an action a reviewer approved has a receipt. Calls that passed without review, and actions that were rejected, timed out or cancelled, have none.
+- Only an action a reviewer approved has a receipt. Calls that passed without review, and actions that were rejected, timed out or cancelled, have none. Nor has a call that was changed in the database, or one held by an earlier version that kept nothing to compare it with.
 - The receiver must check it against a public key obtained from you separately. The key inside the receipt is a convenience and proves nothing.
 - A receipt does not say the action has run, that the approval was wise, or who the reviewer is beyond their key label. It is not an identity standard: the receiver has to choose to accept it.
 - Issuing one needs a viewer key or higher (not an agent key) and is written to the audit log.
@@ -412,7 +443,7 @@ What it does and does not do:
 
 ## Reviewer dashboard
 
-A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`).
+A card shows what the reviewer needs to decide: the tool, the risk, which agent asks, the rule that held the call (none when the tool's name alone was the reason), the arguments, and anything else that reaches the tool with this call (`extra_inputs`). A red note marks a call that was changed in the database since it was held; that one can only be rejected.
 
 | Key | Action |
 |-----|--------|

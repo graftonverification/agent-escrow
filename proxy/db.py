@@ -7,9 +7,14 @@ import os as _os
 import sqlite3
 import threading
 import time
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+
+from .safe_json import arguments_digest
 
 DB_PATH: Path = Path(_os.environ.get("DB_PATH") or Path(__file__).parent / "escrow.db")
 
@@ -18,7 +23,9 @@ DB_PATH: Path = Path(_os.environ.get("DB_PATH") or Path(__file__).parent / "escr
 # the event loop thread.
 _lock = threading.RLock()
 _conn: sqlite3.Connection | None = None
+_in_transaction = False  # guarded by _lock
 
+# How much of an upstream answer the reviewer pages show.
 _MAX_RESULT_CHARS = 20_000
 
 
@@ -45,6 +52,35 @@ def _query(sql: str, params: tuple | list = ()) -> list[sqlite3.Row]:
     conn = get_conn()
     with _lock:
         return conn.execute(sql, params).fetchall()
+
+
+@contextmanager
+def transaction() -> Iterator[sqlite3.Connection]:
+    """Everything written inside is stored together, or not at all.  Blocks may be nested.
+
+    BEGIN IMMEDIATE takes SQLite's write lock before the first read, so another process (the
+    command line that registers signing keys, for one) cannot write between reading the last
+    hash of the audit chain and adding the next entry.
+
+    Never `await` inside: the lock belongs to the thread, so every other request on the event
+    loop would join this transaction.
+    """
+    global _in_transaction
+    conn = get_conn()
+    with _lock:
+        if _in_transaction:
+            yield conn
+            return
+        conn.execute("BEGIN IMMEDIATE")
+        _in_transaction = True
+        try:
+            yield conn
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            _in_transaction = False
 
 
 def ensure_db() -> None:
@@ -154,9 +190,15 @@ def insert_action(
     session_id: str | None = None,
     extra_inputs: dict[str, Any] | None = None,
     hold_rule: str | None = None,
+    ip_address: str | None = None,
 ) -> None:
-    """Store a held action.  rpc_payload and session_id are kept so an
-    async-mode action can be sent upstream later, after approval.
+    """Store a held action and its `action.created` audit entry, both or neither.
+
+    The entry carries a fingerprint of everything stored here, so a later change to the
+    stored action shows (`record_problem`).
+
+    rpc_payload and session_id are kept so an async-mode action can be sent upstream
+    later, after approval.
 
     `extra_inputs` is everything other than `arguments` that will reach the
     upstream tool if this call is approved (MRTR's `inputResponses` and
@@ -166,34 +208,51 @@ def insert_action(
 
     `hold_rule` is the rule that held the call, for the reviewer.  NULL when the
     name of the tool alone was the reason."""
-    conn = get_conn()
-    with _lock:
+    row = {
+        "id": action_id,
+        "rpc_id": str(rpc_id),
+        "tool_name": tool_name,
+        "category": category,
+        "risk_level": risk_level,
+        "reason": reason,
+        "raw_arguments": json.dumps(args),
+        "submitted_by": submitted_by,
+        "created_at": _utcnow(),
+        "hold_mode": hold_mode,
+        "rpc_payload": json.dumps(rpc_payload) if rpc_payload is not None else None,
+        "session_id": session_id,
+        "extra_inputs": json.dumps(extra_inputs, sort_keys=True) if extra_inputs else None,
+        "hold_rule": hold_rule,
+    }
+    detail: dict[str, Any] = {
+        "tool_name": tool_name,
+        "risk_level": risk_level,
+        "category": category,
+        "hold_mode": hold_mode,
+        # The same value as in an approval receipt: it says which arguments were asked for.
+        "arguments_sha256": arguments_digest(args),
+        "record_sha256": _fingerprint(row),
+    }
+    if extra_inputs:
+        detail["extra_inputs"] = extra_inputs
+    if hold_rule:
+        detail["rule"] = hold_rule
+    with transaction() as conn:
         conn.execute(
             """
             INSERT INTO pending_actions (
-                id, rpc_id, tool_name, category, risk_level, reason,
-                raw_arguments, status, submitted_by, created_at,
-                hold_mode, rpc_payload, session_id, extra_inputs, hold_rule
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, 'PENDING', ?, ?, ?, ?, ?, ?, ?)
+                id, rpc_id, tool_name, category, risk_level, reason, raw_arguments, submitted_by,
+                created_at, hold_mode, rpc_payload, session_id, extra_inputs, hold_rule, status
+            ) VALUES (
+                :id, :rpc_id, :tool_name, :category, :risk_level, :reason, :raw_arguments, :submitted_by,
+                :created_at, :hold_mode, :rpc_payload, :session_id, :extra_inputs, :hold_rule, 'PENDING'
+            )
             """,
-            (
-                action_id,
-                str(rpc_id),
-                tool_name,
-                category,
-                risk_level,
-                reason,
-                json.dumps(args),
-                submitted_by,
-                _utcnow(),
-                hold_mode,
-                json.dumps(rpc_payload) if rpc_payload is not None else None,
-                session_id,
-                json.dumps(extra_inputs, sort_keys=True) if extra_inputs else None,
-                hold_rule,
-            ),
+            row,
         )
-        conn.commit()
+        insert_audit_log(
+            "action.created", action_id=action_id, actor=submitted_by, ip_address=ip_address, detail=detail
+        )
 
 
 def list_expired_async(older_than_seconds: float) -> list[dict[str, Any]]:
@@ -211,40 +270,93 @@ def update_action_status(
     status: str,
     rejection_reason: str | None = None,
     resolved_by: str | None = None,
+    *,
+    event: str | None = None,
+    actor: str | None = None,
+    ip_address: str | None = None,
+    detail: dict[str, Any] | None = None,
 ) -> bool:
-    """Update status only if currently PENDING. Returns True if updated."""
-    conn = get_conn()
-    with _lock:
+    """Decide an action, only if it is still PENDING.  Returns True if this call decided it.
+
+    The decision and its audit entry are stored together or not at all, so no caller can
+    act on a decision that is not in the log.  Without `event` it is a reviewer's decision:
+    `action.approved` or `action.rejected`, made by `resolved_by`.
+    """
+    if event is None:
+        event = "action.approved" if status == "APPROVED" else "action.rejected"
+        detail = {"rejection_reason": rejection_reason} if rejection_reason else None
+    now = _utcnow()
+    with transaction() as conn:
         cur = conn.execute(
             """
             UPDATE pending_actions
             SET status = ?, rejection_reason = ?, resolved_by = ?, resolved_at = ?
             WHERE id = ? AND status = 'PENDING'
             """,
-            (status, rejection_reason, resolved_by, _utcnow(), action_id),
+            (status, rejection_reason, resolved_by, now, action_id),
         )
-        conn.commit()
-    return cur.rowcount > 0
+        if cur.rowcount == 0:
+            return False
+        insert_audit_log(
+            event,
+            action_id=action_id,
+            actor=actor or resolved_by,
+            ip_address=ip_address,
+            detail=detail,
+            created_at=now,
+        )
+    return True
 
 
-def record_execution(action_id: str, status: str, result: Any) -> None:
-    """Store what happened when an approved action was sent upstream.
+def record_execution(
+    action_id: str,
+    status: str,
+    result: Any,
+    *,
+    event: str | None = None,
+    actor: str | None = None,
+    ip_address: str | None = None,
+    detail: dict[str, Any] | None = None,
+) -> None:
+    """Store what happened when an approved action was sent upstream, with its audit entry.
 
-    status is SUCCEEDED, FAILED or UNKNOWN: sent, and then either no answer came in
-    time or the proxy was interrupted before the upstream answered, so it may have
-    run.  The upstream response is stored as JSON,
-    truncated to keep the table small.
+    status is SUCCEEDED, FAILED or UNKNOWN: sent, and then either no usable answer came
+    back or the proxy was interrupted before the upstream answered, so it may have run.
+    The upstream response is stored as JSON.  In async mode the agent collects it from
+    here, so it is kept whole; in wait mode the agent has already had it, and it is cut to
+    keep the table small.
     """
     text = json.dumps(result, default=str)
-    if len(text) > _MAX_RESULT_CHARS:
-        text = text[:_MAX_RESULT_CHARS] + "…[truncated]"
-    conn = get_conn()
-    with _lock:
+    with transaction() as conn:
         conn.execute(
-            "UPDATE pending_actions SET execution_status=?, execution_result=?, executed_at=? WHERE id=?",
-            (status, text, _utcnow(), action_id),
+            "UPDATE pending_actions SET execution_status = ?, executed_at = ?,"
+            " execution_result = CASE hold_mode WHEN 'async' THEN ? ELSE ? END WHERE id = ?",
+            (status, _utcnow(), text, _shortened(text), action_id),
         )
-        conn.commit()
+        insert_audit_log(
+            event or {"SUCCEEDED": "action.executed", "FAILED": "action.execution_failed"}.get(status, _NO_ANSWER),
+            action_id=action_id,
+            actor=actor,
+            ip_address=ip_address,
+            detail=detail,
+        )
+
+
+def _shortened(text: str) -> str:
+    return text if len(text) <= _MAX_RESULT_CHARS else text[:_MAX_RESULT_CHARS] + "…[truncated]"
+
+
+def approved_without_outcome() -> list[dict[str, Any]]:
+    """Approved actions with no record of what happened when they were sent.
+
+    At start, this is what a proxy that was killed left behind.  Rows without a hold mode
+    are from versions that did not record outcomes at all.
+    """
+    rows = _query(
+        "SELECT id, tool_name FROM pending_actions "
+        "WHERE status = 'APPROVED' AND execution_status IS NULL AND hold_mode IS NOT NULL"
+    )
+    return [dict(r) for r in rows]
 
 
 def find_pending_wait_actions(submitted_by: str | None, session_id: str | None, rpc_id: str) -> list[dict[str, Any]]:
@@ -272,21 +384,24 @@ def count_pending() -> int:
 
 
 def reject_stale_pending(reason: str) -> list[str]:
-    """Mark all PENDING rows as REJECTED. Called on startup when in-memory
-    waiters are gone.  Returns the ids that were rejected.
+    """Mark all PENDING rows as REJECTED, with an audit entry for each. Called on startup
+    when in-memory waiters are gone.  Returns the ids that were rejected.
 
     NOTE: this assumes a single proxy process owns the database.  Running
     several instances against one database is not supported yet.
     """
-    conn = get_conn()
-    with _lock:
-        ids = [r[0] for r in conn.execute("SELECT id FROM pending_actions WHERE status='PENDING'")]
-        conn.execute(
-            "UPDATE pending_actions SET status='REJECTED', rejection_reason=?, resolved_by='system', resolved_at=? WHERE status='PENDING'",
-            (reason, _utcnow()),
-        )
-        conn.commit()
-    return ids
+    with transaction() as conn:
+        rows = conn.execute("SELECT id, tool_name FROM pending_actions WHERE status='PENDING'").fetchall()
+        for row in rows:
+            update_action_status(
+                row["id"],
+                "REJECTED",
+                reason,
+                resolved_by="system",
+                event="action.cancelled",
+                detail={"tool_name": row["tool_name"], "why": "server_restarted"},
+            )
+    return [row["id"] for row in rows]
 
 
 # ---------------------------------------------------------------------------
@@ -296,13 +411,11 @@ def reject_stale_pending(reason: str) -> list[str]:
 
 def add_agent_key(keyid: str, label: str, public_key: str) -> bool:
     """Register a public key. False if that key is already registered."""
-    conn = get_conn()
-    with _lock:
+    with transaction() as conn:
         cur = conn.execute(
             "INSERT OR IGNORE INTO agent_keys (keyid, label, public_key, created_at) VALUES (?, ?, ?, ?)",
             (keyid, label, public_key, _utcnow()),
         )
-        conn.commit()
     return cur.rowcount > 0
 
 
@@ -317,13 +430,11 @@ def list_agent_keys() -> list[dict[str, Any]]:
 
 def revoke_agent_key(keyid: str, reason: str) -> bool:
     """Revoke a key that is in use. False if there is no such key, or it is already revoked."""
-    conn = get_conn()
-    with _lock:
+    with transaction() as conn:
         cur = conn.execute(
             "UPDATE agent_keys SET revoked_at = ?, revoked_reason = ? WHERE keyid = ? AND revoked_at IS NULL",
             (_utcnow(), reason, keyid),
         )
-        conn.commit()
     return cur.rowcount > 0
 
 
@@ -333,14 +444,12 @@ def use_agent_nonce(keyid: str, nonce: str, expires_at: int) -> bool:
     The database decides: the primary key lets exactly one request through, even if two
     arrive together. Nonces past their expiry are cleared as new ones come in.
     """
-    conn = get_conn()
-    with _lock:
+    with transaction() as conn:
         conn.execute("DELETE FROM agent_nonces WHERE expires_at < ?", (int(time.time()),))
         cur = conn.execute(
             "INSERT OR IGNORE INTO agent_nonces (keyid, nonce, expires_at) VALUES (?, ?, ?)",
             (keyid, nonce, int(expires_at)),
         )
-        conn.commit()
     return cur.rowcount > 0
 
 
@@ -352,6 +461,8 @@ def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
     item = dict(row)
     for col in _PRIVATE_COLUMNS:
         item.pop(col, None)
+    if item.get("execution_result"):
+        item["execution_result"] = _shortened(item["execution_result"])
     try:
         item["raw_arguments"] = json.loads(item["raw_arguments"])
     except (TypeError, json.JSONDecodeError):
@@ -365,8 +476,15 @@ def _decode_row(row: sqlite3.Row) -> dict[str, Any]:
 
 
 def get_pending_actions() -> list[dict[str, Any]]:
-    rows = _query("SELECT * FROM pending_actions WHERE status = 'PENDING' ORDER BY created_at ASC")
-    return [_decode_row(r) for r in rows]
+    """The calls that wait for a reviewer.  `problem` says why one cannot be approved.
+
+    It is checked here too, not only on approval: a call that was changed while it was
+    looked at and changed back afterwards must not be approved for what it said meanwhile.
+    """
+    # Under the lock, so that a decision made meanwhile is not taken for a difference.
+    with _lock:
+        rows = _query("SELECT * FROM pending_actions WHERE status = 'PENDING' ORDER BY created_at ASC")
+        return [{**_decode_row(r), "problem": record_problem(dict(r))} for r in rows]
 
 
 def get_resolved_history(limit: int = 20) -> list[dict[str, Any]]:
@@ -387,6 +505,11 @@ def get_resolved_history(limit: int = 20) -> list[dict[str, Any]]:
 # any row breaks every hash after it, which verify_audit_chain() detects.
 # With ESCROW_AUDIT_KEY set, someone with write access to the database but not
 # the key cannot rebuild a valid chain.
+#
+# Nothing comes after the newest rows, so the chain alone does not miss them.  The ids do:
+# SQLite never uses one twice and remembers the last one it gave out.  Someone who also
+# resets that counter, or puts back an older copy of the whole database, leaves no trace in
+# the database at all.  Only a checkpoint kept outside shows that.
 
 _AUDIT_FIELDS = ("event_type", "action_id", "actor", "ip_address", "detail", "created_at")
 
@@ -407,17 +530,17 @@ def insert_audit_log(
     actor: str | None = None,
     ip_address: str | None = None,
     detail: dict[str, Any] | None = None,
+    created_at: str | None = None,
 ) -> None:
-    conn = get_conn()
     fields = {
         "event_type": event_type,
         "action_id": action_id,
         "actor": actor,
         "ip_address": ip_address,
         "detail": json.dumps(detail, sort_keys=True, default=str) if detail is not None else None,
-        "created_at": _utcnow(),
+        "created_at": created_at or _utcnow(),
     }
-    with _lock:
+    with transaction() as conn:
         last = conn.execute("SELECT hash FROM audit_log ORDER BY id DESC LIMIT 1").fetchone()
         prev_hash = last[0] if last and last[0] else ""
         digest = _audit_digest(prev_hash, fields)
@@ -427,7 +550,6 @@ def insert_audit_log(
                VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
             (*(fields[k] for k in _AUDIT_FIELDS), prev_hash, digest),
         )
-        conn.commit()
 
 
 def audit_head() -> dict[str, Any]:
@@ -444,29 +566,183 @@ def audit_head() -> dict[str, Any]:
     return {"last_id": last[0], "hash": last[1], "rows": rows}
 
 
+def _untouched(entry: dict[str, Any]) -> bool:
+    """True if this one entry still has the content it was hashed with."""
+    return entry["hash"] is not None and _audit_digest(entry["prev_hash"] or "", entry) == entry["hash"]
+
+
 def verify_audit_chain() -> dict[str, Any]:
-    """Recompute the chain.  Returns {"ok", "checked", "first_bad_id"}."""
-    rows = _query("SELECT * FROM audit_log ORDER BY id ASC")
-    prev = ""
+    """Recompute the chain, look for missing entries, and compare every action with the log.
+
+    Returns {"ok", "checked", "first_bad_id", "changed_actions", "actions_not_covered"}.
+    `first_bad_id` is the first entry that was changed or is missing.  `changed_actions` are
+    the actions that no longer say what the log says.  `actions_not_covered` counts the ones
+    held by a version that kept no fingerprint: nothing can be said about those.
+    """
+    first_bad: int | None = None
     checked = 0
-    for row in rows:
-        r = dict(row)
-        if r.get("hash") is None:  # rows written before hashing existed
-            continue
-        if r.get("prev_hash") != prev or _audit_digest(prev, r) != r["hash"]:
-            return {"ok": False, "checked": checked, "first_bad_id": r["id"]}
-        prev = r["hash"]
-        checked += 1
-    return {"ok": True, "checked": checked, "first_bad_id": None}
+    logged: dict[str, _Logged] = {}
+    changed: list[dict[str, str]] = []
+    not_covered = 0
+    # A connection of its own sees both tables as they are at one moment, and does not keep
+    # the proxy waiting while a long log is read.
+    with closing(sqlite3.connect(str(DB_PATH))) as conn:
+        conn.row_factory = sqlite3.Row
+        conn.execute("BEGIN")
+        prev, next_id = "", 1
+        for entry in map(dict, conn.execute("SELECT * FROM audit_log ORDER BY id ASC")):
+            if entry["id"] != next_id:
+                first_bad = first_bad or next_id
+            next_id = entry["id"] + 1
+            if entry["hash"] is None and not checked and first_bad is None:
+                continue  # written before hashing existed; those can only come first
+            untouched = _untouched(entry)
+            if untouched and entry["prev_hash"] == prev:
+                checked += 1
+            else:
+                first_bad = first_bad or entry["id"]
+            prev = entry["hash"]
+            if untouched and entry["action_id"]:
+                logged.setdefault(entry["action_id"], _Logged()).add(entry)
+        last_given = conn.execute("SELECT seq FROM sqlite_sequence WHERE name = 'audit_log'").fetchone()
+        if last_given and last_given[0] >= next_id:
+            first_bad = first_bad or next_id
+        for action in map(dict, conn.execute("SELECT * FROM pending_actions ORDER BY created_at")):
+            problem = logged.get(action["id"], _Logged()).problem(action)
+            if problem == NOT_COVERED:
+                not_covered += 1
+            elif problem:
+                changed.append({"action_id": action["id"], "problem": problem})
+    return {
+        "ok": first_bad is None and not changed,
+        "checked": checked,
+        "first_bad_id": first_bad,
+        "changed_actions": changed,
+        "actions_not_covered": not_covered,
+    }
 
 
-def get_audit_log(
-    limit: int = 50,
-    action_id: str | None = None,
-    event_type: str | None = None,
-    since: str | None = None,
-    until: str | None = None,
-) -> list[dict[str, Any]]:
+# ---------------------------------------------------------------------------
+# Comparing an action with the audit log
+# ---------------------------------------------------------------------------
+# The action table is an ordinary table: someone who can write to the database can change the
+# amount of a payment after a reviewer approved it.  The log shows it, because its entries are
+# hashed with a key that is not in the database (ESCROW_AUDIT_KEY).  So the entry written when
+# a call is held carries a fingerprint of everything stored with it, and nothing relies on a
+# stored call before `record_problem` has compared the two: not an approval, not the sending
+# of the call, not a receipt.
+
+# Written when the call is held and never changed afterwards.  A new column belongs here,
+# unless it says something about the decision or the outcome.
+_FIXED_COLUMNS = (
+    "id",
+    "rpc_id",
+    "tool_name",
+    "category",
+    "risk_level",
+    "reason",
+    "raw_arguments",
+    "submitted_by",
+    "created_at",
+    "hold_mode",
+    "rpc_payload",
+    "session_id",
+    "extra_inputs",
+    "hold_rule",
+)
+
+# The entries that decide an action, and the status each one gives.
+_DECISIONS = {
+    "action.approved": "APPROVED",
+    "action.rejected": "REJECTED",
+    "action.timeout": "REJECTED",
+    "action.cancelled": "REJECTED",
+}
+
+# The entries that say what happened when it was sent, and the outcome each one gives.
+_NO_ANSWER = "action.execution_unknown"
+_OUTCOMES = {
+    "action.executed": "SUCCEEDED",
+    "action.execution_failed": "FAILED",
+    "action.not_sent": "FAILED",
+    _NO_ANSWER: "UNKNOWN",
+    "action.execution_interrupted": "UNKNOWN",
+}
+
+NOT_COVERED = "the call was held by an older version, which kept no fingerprint of it"
+
+
+def _fingerprint(action: dict[str, Any]) -> str:
+    stored = json.dumps([action[column] for column in _FIXED_COLUMNS], separators=(",", ":"))
+    return hashlib.sha256(stored.encode()).hexdigest()
+
+
+@dataclass(slots=True)
+class _Logged:
+    """What the audit log says about one action."""
+
+    held: bool = False
+    fingerprint: str | None = None
+    status: str = "PENDING"
+    resolved_by: str | None = None
+    resolved_at: str | None = None
+    outcome: str | None = None
+
+    def add(self, entry: dict[str, Any]) -> None:
+        event = entry["event_type"]
+        if event == "action.created":
+            self.held = True
+            self.fingerprint = json.loads(entry["detail"] or "{}").get("record_sha256")
+        elif event in _DECISIONS:
+            self.status = _DECISIONS[event]
+            # In a timeout or a withdrawal no reviewer acted; the action then says "system".
+            self.resolved_by = entry["actor"] if event in ("action.approved", "action.rejected") else "system"
+            self.resolved_at = entry["created_at"]
+        elif event in _OUTCOMES:
+            self.outcome = _OUTCOMES[event]
+
+    def problem(self, action: dict[str, Any]) -> str | None:
+        if not self.held:
+            return "the audit log has no entry for this call, or that entry was changed"
+        if self.fingerprint is None:
+            return NOT_COVERED
+        if _fingerprint(action) != self.fingerprint:
+            return "the call was changed after it was held"
+        if (action["status"], action["resolved_by"], action["resolved_at"]) != (
+            self.status,
+            self.resolved_by,
+            self.resolved_at,
+        ):
+            return "the audit log does not show the decision that is stored with the call"
+        if action["execution_status"] != self.outcome:
+            return "the audit log does not show the outcome that is stored with the call"
+        return None
+
+
+def record_problem(action: dict[str, Any]) -> str | None:
+    """Why this action (a whole row, from `get_action`) cannot be relied on.  None if it can.
+
+    Outside the event loop, read the row and call this in one `transaction()`.
+    """
+    logged = _Logged()
+    for entry in map(dict, _query("SELECT * FROM audit_log WHERE action_id = ? ORDER BY id", (action["id"],))):
+        if _untouched(entry):
+            logged.add(entry)
+    return logged.problem(action)
+
+
+def approved_from(action_id: str) -> str | None:
+    """The network address the approval of this action came from."""
+    rows = _query(
+        "SELECT ip_address FROM audit_log WHERE action_id = ? AND event_type = 'action.approved' ORDER BY id DESC",
+        (action_id,),
+    )
+    return rows[0][0] if rows else None
+
+
+def _audit_filter(
+    action_id: str | None = None, event_type: str | None = None, since: str | None = None, until: str | None = None
+) -> tuple[str, list[Any]]:
     clauses: list[str] = []
     params: list[Any] = []
     if action_id:
@@ -479,19 +755,44 @@ def get_audit_log(
         clauses.append("created_at >= ?")
         params.append(since)
     if until:
-        clauses.append("created_at <= ?")
-        params.append(until)
-    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        # Compared only as far as `until` goes, so that a date means the whole of that day (UTC).
+        clauses.append("substr(created_at, 1, length(?)) <= ?")
+        params += [until, until]
+    return (f"WHERE {' AND '.join(clauses)}" if clauses else ""), params
+
+
+def _decode_entry(row: sqlite3.Row) -> dict[str, Any]:
+    entry = dict(row)
+    if entry.get("detail"):
+        try:
+            entry["detail"] = json.loads(entry["detail"])
+        except (TypeError, json.JSONDecodeError):
+            pass
+    return entry
+
+
+def get_audit_log(limit: int = 50, action_id: str | None = None, event_type: str | None = None) -> list[dict[str, Any]]:
+    """The newest entries, newest first."""
+    where, params = _audit_filter(action_id, event_type)
     params.append(max(1, min(int(limit), 100_000)))
     # `where` only joins the fixed clauses above; every value is a bound parameter.
     rows = _query(f"SELECT * FROM audit_log {where} ORDER BY id DESC LIMIT ?", params)  # noqa: S608
-    result = []
-    for row in rows:
-        d = dict(row)
-        if d.get("detail"):
-            try:
-                d["detail"] = json.loads(d["detail"])
-            except (TypeError, json.JSONDecodeError):
-                pass
-        result.append(d)
-    return result
+    return [_decode_entry(row) for row in rows]
+
+
+def audit_log_pages(
+    since: str | None = None, until: str | None = None, limit: int | None = None
+) -> Iterator[list[dict[str, Any]]]:
+    """Every entry in that time, oldest first; with `limit`, only the newest ones.
+
+    A page at a time, so a log of any length can be exported without loading it whole.
+    """
+    where, params = _audit_filter(since=since, until=until)
+    last_id = 0
+    if limit is not None:
+        newest = f"SELECT id FROM audit_log {where} ORDER BY id DESC LIMIT ?"  # noqa: S608 (as above)
+        last_id = (_query(f"SELECT MIN(id) FROM ({newest})", [*params, limit])[0][0] or 1) - 1  # noqa: S608
+    page = f"SELECT * FROM audit_log {where or 'WHERE 1'} AND id > ? ORDER BY id LIMIT 1000"  # noqa: S608
+    while rows := _query(page, [*params, last_id]):
+        yield [_decode_entry(row) for row in rows]
+        last_id = rows[-1]["id"]

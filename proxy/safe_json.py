@@ -18,6 +18,7 @@ must not take the reviewer API down with it.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
@@ -148,3 +149,12 @@ def clean(value: Any, _depth: int = 1) -> Any:
             return {clean(k) if isinstance(k, str) else k: clean(v, _depth + 1) for k, v in value.items()}
         return [clean(v, _depth + 1) for v in value]
     return value
+
+
+def arguments_digest(arguments: Any) -> str:
+    """SHA-256 of a call's arguments as canonical JSON.  Whoever checks a receipt computes the same.
+
+    `surrogatepass` is for rows from before such text was refused; it changes nothing else.
+    """
+    canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    return hashlib.sha256(canonical.encode("utf-8", "surrogatepass")).hexdigest()

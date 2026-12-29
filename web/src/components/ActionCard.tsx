@@ -93,6 +93,13 @@ export default function ActionCard({
         )}
       </div>
 
+      {action.problem && (
+        <p role="alert" className="text-sm text-red-300 bg-red-950 border border-red-700 rounded-lg p-3">
+          Do not rely on what is shown here: {action.problem}. It cannot be approved, only rejected.
+          Find out who can change the database.
+        </p>
+      )}
+
       {/* Agent reason */}
       {action.reason && action.reason !== 'No justification provided by agent.' && (
         <p className="text-sm text-gray-300 italic border-l-2 border-gray-700 pl-3">
@@ -123,7 +130,8 @@ export default function ActionCard({
       <div className="flex items-center gap-3 pt-1">
         <button
           onClick={(e) => { e.stopPropagation(); onApprove() }}
-          className="flex items-center gap-1.5 px-4 py-2 bg-green-800 hover:bg-green-700 active:bg-green-900 text-green-100 text-sm rounded-lg font-medium transition-colors"
+          disabled={Boolean(action.problem)}
+          className="flex items-center gap-1.5 px-4 py-2 bg-green-800 hover:bg-green-700 active:bg-green-900 text-green-100 text-sm rounded-lg font-medium transition-colors disabled:opacity-40 disabled:pointer-events-none"
         >
           Approve
           <kbd className="opacity-50 text-xs font-mono bg-green-900 px-1 rounded">J</kbd>

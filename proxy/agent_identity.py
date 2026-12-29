@@ -196,22 +196,24 @@ def register(public_pem: str, label: str, actor: str = "cli", ip_address: str | 
         raise IdentityError("the key must be an Ed25519 public key")
     keyid = checkpoint.fingerprint(public_pem)
     db.ensure_db()
-    if not db.add_agent_key(keyid, label, public_pem.strip() + "\n"):
-        raise IdentityError(f"that key is already registered (key id {keyid})")
-    db.insert_audit_log(
-        "agent_key.registered", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "label": label}
-    )
+    with db.transaction():
+        if not db.add_agent_key(keyid, label, public_pem.strip() + "\n"):
+            raise IdentityError(f"that key is already registered (key id {keyid})")
+        db.insert_audit_log(
+            "agent_key.registered", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "label": label}
+        )
     return keyid
 
 
 def revoke(keyid: str, reason: str, actor: str = "cli", ip_address: str | None = None) -> None:
     db.ensure_db()
     reason = reason.strip()[:200]
-    if not db.revoke_agent_key(keyid, reason):
-        raise IdentityError(f"no key that is still in use has the id {keyid}")
-    db.insert_audit_log(
-        "agent_key.revoked", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "reason": reason}
-    )
+    with db.transaction():
+        if not db.revoke_agent_key(keyid, reason):
+            raise IdentityError(f"no key that is still in use has the id {keyid}")
+        db.insert_audit_log(
+            "agent_key.revoked", actor=actor, ip_address=ip_address, detail={"keyid": keyid, "reason": reason}
+        )
 
 
 def main(argv: list[str]) -> int:

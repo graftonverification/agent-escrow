@@ -16,20 +16,21 @@ approver is beyond the label of the key they used. The arguments are not in the 
 only their SHA-256, so a receipt can be shown without disclosing them.
 
 Receipts are issued only for actions a reviewer approved. Calls that passed without review,
-and actions that were rejected, timed out or cancelled, have none.
+and actions that were rejected, timed out or cancelled, have none. Nor has an action whose
+stored call or approval is not the one in the audit log.
 """
 
 from __future__ import annotations
 
 import base64
-import hashlib
 import json
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import checkpoint
+from . import checkpoint, db
+from .safe_json import arguments_digest
 
 FORMAT = "agent-escrow-approval-receipt/1"
 SIGNED_FIELDS = (
@@ -57,12 +58,6 @@ class NoReceipt(ReceiptError):
     """This action is not one a reviewer approved, so it has no receipt."""
 
 
-def arguments_digest(arguments: Any) -> str:
-    """SHA-256 of a call's arguments as canonical JSON. Both sides compute it the same way."""
-    canonical = json.dumps(arguments, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
-
-
 def message(fields: dict[str, Any]) -> bytes:
     """The exact bytes that are signed."""
     return json.dumps({k: fields[k] for k in SIGNED_FIELDS}, sort_keys=True, separators=(",", ":")).encode()
@@ -78,6 +73,9 @@ def issue(action: dict[str, Any]) -> dict[str, Any]:
     approver = (action.get("resolved_by") or "").strip()
     if approver in _NOT_A_REVIEWER or not action.get("resolved_at"):
         raise NoReceipt("this action has no recorded reviewer")
+    problem = db.record_problem(action)
+    if problem:
+        raise NoReceipt(f"no receipt: {problem}")
     try:
         arguments = json.loads(action["raw_arguments"])
     except (KeyError, TypeError, ValueError) as exc:

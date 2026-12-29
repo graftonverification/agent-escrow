@@ -80,7 +80,6 @@ async def test_a_receipt_names_the_reviewer_and_the_exact_call(client, key):
 
 
 async def test_only_an_action_a_reviewer_approved_has_a_receipt(client, key):
-    before = db.audit_head()["rows"]
     assert (await client.get("/api/actions/nope/receipt")).status_code == 404
 
     _hold("pending")
@@ -103,7 +102,7 @@ async def test_only_an_action_a_reviewer_approved_has_a_receipt(client, key):
         conn.commit()
         r = await client.get(f"/api/actions/{action_id}/receipt")
         assert r.status_code == 409 and "no recorded reviewer" in r.json()["detail"], who
-    assert db.audit_head()["rows"] == before  # nothing refused is recorded as issued
+    assert db.get_audit_log(event_type="action.receipt_issued") == []  # nothing refused is recorded as issued
 
 
 async def test_any_change_to_a_receipt_breaks_it(client, key):
