@@ -11,8 +11,9 @@
 - Without MCP_UPSTREAM_URL it returns a mock result, but only in dev mode.
 - An upstream HTTP error keeps the upstream's JSON-RPC error (code and message
   only).  Any other error body is dropped: upstream text is untrusted.
-- A timeout after the request was sent is an unknown outcome, not a failure:
-  the tool may have run.
+- Once the request was sent, no usable answer (none in time, a broken connection,
+  an empty or unreadable reply, a gateway's 502 or 504) is an unknown outcome,
+  not a failure: the tool may have run.
 - `end_session` forwards a client's DELETE so the upstream can free the session.
 """
 
@@ -53,7 +54,7 @@ class ForwardResult:
     body: dict | None  # None for 202/notification acks
     status_code: int = 200  # the status to answer the client with
     headers: dict[str, str] = field(default_factory=dict)
-    # True when the request was sent but no answer came back in time, so
+    # True when the request was sent but no usable answer came back, so
     # nobody knows whether the upstream acted on it.
     outcome_unknown: bool = False
 
@@ -64,6 +65,22 @@ class ForwardResult:
 
 def _error(rpc_id: Any, code: int, message: str) -> ForwardResult:
     return ForwardResult({"jsonrpc": "2.0", "id": rpc_id, "error": {"code": code, "message": message}})
+
+
+def _unknown(rpc_id: Any, code: int, what_happened: str) -> ForwardResult:
+    """The request went out, and whether it was acted on cannot be told from what came back."""
+    result = _error(
+        rpc_id,
+        code,
+        f"{what_happened} Outcome unknown: the call may have run. Do not retry blindly; check first.",
+    )
+    result.outcome_unknown = True
+    return result
+
+
+def no_answer(rpc_id: Any) -> ForwardResult:
+    """A tool call answered with "accepted" and nothing else: only a notification may be."""
+    return _unknown(rpc_id, -32004, "The upstream MCP server accepted the call but sent no result.")
 
 
 def _upstream_timeout() -> float:
@@ -111,6 +128,9 @@ def _upstream_rpc_error(resp: httpx.Response, rpc_id: Any) -> dict | None:
 def _http_error(resp: httpx.Response, rpc_id: Any, had_session: bool) -> ForwardResult:
     """Turn an upstream HTTP error into the answer for the client."""
     body = _upstream_rpc_error(resp, rpc_id)
+    if body is None and resp.status_code in (502, 504):
+        # From a gateway that did reach the upstream, or tried to, and has no answer from it.
+        return _unknown(rpc_id, -32002, f"Upstream HTTP error: {resp.status_code}.")
     if body is None:
         body = _error(rpc_id, -32002, f"Upstream HTTP error: {resp.status_code}").body
     # Every other upstream error status stays a JSON-RPC error in an HTTP 200 answer.
@@ -213,29 +233,34 @@ async def forward_full(payload: dict, headers: dict | None = None) -> ForwardRes
                 body = resp.json()
             # A reply we could not pass on or store (half a surrogate pair, NaN, nesting deep
             # enough to exhaust the stack) is invalid too.
-            if not isinstance(body, dict) or safe_json.too_deep(body) or not safe_json.encodable(body):
-                return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
+            if (
+                not isinstance(body, dict)
+                or not body.keys() & {"result", "error"}
+                or safe_json.too_deep(body)
+                or not safe_json.encodable(body)
+            ):
+                return _unknown(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
             return ForwardResult(body, headers=back)
     except (httpx.ConnectTimeout, httpx.PoolTimeout):
         # Nothing was sent, so nothing ran.
         return _error(rpc_id, -32001, "Upstream MCP server timed out before the request was sent.")
+    except (httpx.ConnectError, httpx.ProxyError, httpx.UnsupportedProtocol, httpx.LocalProtocolError) as exc:
+        # The same: there was no connection, or the request was not one that can be sent.
+        return _error(rpc_id, -32003, f"Could not reach upstream MCP server: {exc}")
     except httpx.TimeoutException:
-        # The request went out and no answer came back in time.  The upstream
-        # may still have acted on it, so this is not reported as a failure.
-        result = _error(
+        # From here on the request was sent, at least in part.  The upstream may have
+        # acted on it, so none of these is reported as a failure.
+        return _unknown(
             rpc_id,
             -32001,
-            f"Upstream MCP server timed out: the request was sent but no answer came within {timeout:g} seconds. "
-            "Outcome unknown: the call may have run. Do not retry blindly; check first.",
+            f"Upstream MCP server timed out: the request was sent but no answer came within {timeout:g} seconds.",
         )
-        result.outcome_unknown = True
-        return result
     except httpx.HTTPStatusError as exc:
         return _error(rpc_id, -32002, f"Upstream HTTP error: {exc.response.status_code}")
     except httpx.RequestError as exc:
-        return _error(rpc_id, -32003, f"Could not reach upstream MCP server: {exc}")
+        return _unknown(rpc_id, -32003, f"The connection to the upstream MCP server broke ({type(exc).__name__}).")
     except (ValueError, RecursionError):
-        return _error(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
+        return _unknown(rpc_id, -32004, "Upstream MCP server returned an invalid response.")
 
 
 @dataclass

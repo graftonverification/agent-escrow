@@ -9,7 +9,7 @@ from typing import Any
 from . import db, mirrored_headers, settings
 from .config import classify_tool_call
 from .events import broadcast
-from .forwarder import forward_full
+from .forwarder import forward_full, no_answer
 from .logs import log
 from .notifications import notify_action_added, notify_action_resolved, schedule
 
@@ -17,10 +17,10 @@ EXECUTION_WAITERS: dict[str, dict[str, Any]] = {}
 
 # execution_status of a call that was sent upstream and then interrupted.
 EXECUTION_UNKNOWN = "UNKNOWN"
-# UNKNOWN has two causes: the upstream did not answer in time (the stored result is
-# its error), or the proxy was stopped while the call was out (this record, with no
-# upstream answer at all).  get_result tells the agent which one happened.
-_INTERRUPTED_TEXT = "Interrupted after the call was sent upstream. It is not known whether the tool ran."
+# UNKNOWN has two causes: no usable answer came back (the stored result is the error that
+# says so), or the proxy was stopped while the call was out (this record, with no upstream
+# answer at all).  get_result tells the agent which one happened.
+_INTERRUPTED_TEXT = "The proxy stopped before an answer came back. It is not known whether the tool ran."
 
 DISCONNECTED_REASON = "Agent disconnected before review."
 CANCELLED_REASON = "Agent cancelled the call before review."
@@ -67,8 +67,8 @@ async def _execute(
     """Send the call upstream and record what actually happened.
 
     The result is SUCCEEDED, FAILED or UNKNOWN.  UNKNOWN means the call was
-    sent and the upstream did not answer in time, or the proxy shut down while
-    it was out: either way it may have run.
+    sent and no usable answer came back, or the proxy shut down while it was
+    out: either way it may have run.
 
     Once a call has been sent it cannot be taken back, so the sending does not stop when
     the caller does.  If the agent disconnects while the tool runs, the call carries on
@@ -106,22 +106,11 @@ async def _send_and_record(
     except asyncio.CancelledError:
         # Only a shutdown stops a call that is already with the upstream.  We cannot know
         # whether the tool ran, so say exactly that instead of leaving the record empty.
-        if action_id:
-            db.record_execution(
-                action_id,
-                EXECUTION_UNKNOWN,
-                {"error": _INTERRUPTED_TEXT, "interrupted": True},
-            )
-        db.insert_audit_log(
-            "action.execution_interrupted",
-            action_id=action_id,
-            actor=actor,
-            ip_address=ip_address,
-            detail={"tool_name": tool_name, "outcome": "unknown"},
-        )
-        log.warning("action.execution_interrupted", extra={"action_id": action_id, "tool_name": tool_name})
+        _record_interrupted(action_id, tool_name, actor, ip_address)
         raise
-    body = result.body if result.body is not None else {"jsonrpc": "2.0", "id": payload.get("id"), "result": {}}
+    if result.body is None:
+        result = no_answer(payload.get("id"))
+    body: dict = result.body or {}
     # A tool can also report failure inside a successful JSON-RPC result.
     tool_failed = isinstance(body.get("result"), dict) and body["result"].get("isError") is True
     succeeded = result.ok and not tool_failed
@@ -144,16 +133,34 @@ async def _send_and_record(
         # The tool ran, but the agent that asked was no longer there to get the result.
         detail["result_delivered"] = False
     if action_id:
-        db.record_execution(action_id, status, body)
-    db.insert_audit_log(
-        event,
-        action_id=action_id,
-        actor=actor,
-        ip_address=ip_address,
-        detail=detail,
-    )
+        db.record_execution(action_id, status, body, event=event, actor=actor, ip_address=ip_address, detail=detail)
+    else:
+        db.insert_audit_log(event, actor=actor, ip_address=ip_address, detail=detail)
     log.info(event, extra={"action_id": action_id, "tool_name": tool_name})
     return _without_escrow_meta(body)
+
+
+def _record_interrupted(
+    action_id: str | None, tool_name: str, actor: str | None = None, ip_address: str | None = None
+) -> None:
+    event = "action.execution_interrupted"
+    detail = {"tool_name": tool_name, "outcome": "unknown"}
+    if action_id:
+        stored = {"error": _INTERRUPTED_TEXT, "interrupted": True}
+        db.record_execution(
+            action_id, EXECUTION_UNKNOWN, stored, event=event, actor=actor, ip_address=ip_address, detail=detail
+        )
+    else:
+        db.insert_audit_log(event, actor=actor, ip_address=ip_address, detail=detail)
+    log.warning("action.execution_interrupted", extra={"action_id": action_id, "tool_name": tool_name})
+
+
+def close_unfinished() -> int:
+    """At start: approved calls that a killed proxy left without an outcome.  They may have run."""
+    unfinished = db.approved_without_outcome()
+    for row in unfinished:
+        _record_interrupted(row["id"], row["tool_name"])
+    return len(unfinished)
 
 
 def _without_escrow_meta(body: dict) -> dict:
@@ -339,10 +346,10 @@ async def process_mcp_call(
         "inputResponses" in extra_inputs or "requestState" in extra_inputs
     ):
         classification = {**classification, "action": "HOLD", "rule": "unclassified-extra-inputs"}
-    matched_rule = {"rule": classification["rule"]} if "rule" in classification else {}
-    extra_detail = {"extra_inputs": extra_inputs} if extra_inputs else {}
 
     if classification["action"] == "AUTO_APPROVE":
+        matched_rule = {"rule": classification["rule"]} if "rule" in classification else {}
+        extra_detail = {"extra_inputs": extra_inputs} if extra_inputs else {}
         db.insert_audit_log(
             "action.auto_approved",
             actor=submitted_by,
@@ -375,20 +382,7 @@ async def process_mcp_call(
             session_id=session.get("mcp-session-id"),
             extra_inputs=extra_inputs or None,
             hold_rule=classification.get("rule"),
-        )
-        db.insert_audit_log(
-            "action.created",
-            action_id=action_id,
-            actor=submitted_by,
             ip_address=ip_address,
-            detail={
-                "tool_name": tool_name,
-                "risk_level": classification["risk_level"],
-                "category": classification["category"],
-                "hold_mode": hold_mode,
-                **extra_detail,
-                **matched_rule,
-            },
         )
         log.info(
             "action.held",
@@ -428,14 +422,16 @@ async def process_mcp_call(
             # A reviewer resolved it at the last moment; fall through and honour that.
     except asyncio.CancelledError:
         # Agent disconnected / server shutting down: don't leave it approvable.
-        if db.update_action_status(action_id, "REJECTED", DISCONNECTED_REASON, resolved_by="system"):
-            db.insert_audit_log(
-                "action.cancelled",
-                action_id=action_id,
-                actor=submitted_by,
-                ip_address=ip_address,
-                detail={"tool_name": tool_name, "why": "agent_disconnected"},
-            )
+        if db.update_action_status(
+            action_id,
+            "REJECTED",
+            DISCONNECTED_REASON,
+            resolved_by="system",
+            event="action.cancelled",
+            actor=submitted_by,
+            ip_address=ip_address,
+            detail={"tool_name": tool_name, "why": "agent_disconnected"},
+        ):
             broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
             _tell_it_was_withdrawn(action_id, tool_name)
             log.info("action.cancelled", extra={"action_id": action_id, "tool_name": tool_name})
@@ -443,15 +439,7 @@ async def process_mcp_call(
             # A reviewer approved in the same instant the agent left.  The approval stands
             # in the database, but the call is not sent with nobody waiting for it.  Say so,
             # or the record could not be told from a call that ran and left no trace.
-            db.record_execution(action_id, "FAILED", {"error": NOT_SENT_REASON})
-            db.insert_audit_log(
-                "action.not_sent",
-                action_id=action_id,
-                actor=submitted_by,
-                ip_address=ip_address,
-                detail={"tool_name": tool_name, "why": "agent_gone_at_approval", "sent_upstream": False},
-            )
-            log.warning("action.not_sent", extra={"action_id": action_id, "tool_name": tool_name})
+            _record_not_sent(action_id, tool_name, NOT_SENT_REASON, "agent_gone_at_approval", submitted_by, ip_address)
         raise
     finally:
         EXECUTION_WAITERS.pop(action_id, None)
@@ -459,8 +447,12 @@ async def process_mcp_call(
     # The database is the source of truth for the decision.
     row = db.get_action(action_id) or {}
     if row.get("status") == "APPROVED":
+        problem = _not_as_logged(row)
+        if problem:
+            return _not_run(rpc_id, action_id, f"Action not sent: {problem}.", f"NOT RUN: {problem}.", problem)
+        # The entry about the outcome names the reviewer, so it also has the reviewer's address.
         return await _execute(
-            action_id, payload, forward_headers, tool_name, row.get("resolved_by"), ip_address, outcome
+            action_id, payload, forward_headers, tool_name, row["resolved_by"], db.approved_from(action_id), outcome
         )
 
     why = row.get("rejection_reason") or "No reason provided."
@@ -494,6 +486,32 @@ def _not_run(rpc_id: Any, action_id: str, error_message: str, text: str, reason:
     }
 
 
+def _record_not_sent(
+    action_id: str, tool_name: str, error: str, why: str, actor: str | None, ip_address: str | None
+) -> None:
+    """An approved call that was never sent upstream: say so in the action and in the log."""
+    db.record_execution(
+        action_id,
+        "FAILED",
+        {"error": error},
+        event="action.not_sent",
+        actor=actor,
+        ip_address=ip_address,
+        detail={"tool_name": tool_name, "why": why, "sent_upstream": False},
+    )
+    log.warning("action.not_sent", extra={"action_id": action_id, "tool_name": tool_name, "why": why})
+
+
+def _not_as_logged(row: dict) -> str | None:
+    """The last check before an approved call is sent: does the audit log show this call and
+    this approval?  If not, somebody changed the database: the call is not sent, and why."""
+    problem = db.record_problem(row)
+    if problem:
+        error = f"Not sent: {problem}. The action did not run."
+        _record_not_sent(row["id"], row["tool_name"], error, problem, row.get("resolved_by"), None)
+    return problem
+
+
 def _tell_it_was_withdrawn(action_id: str, tool_name: str) -> None:
     """The agent left or cancelled: nobody has to look at the alert any more."""
     schedule(notify_action_resolved(action_id=action_id, tool_name=tool_name, status="CANCELLED", resolved_by="system"))
@@ -502,10 +520,14 @@ def _tell_it_was_withdrawn(action_id: str, tool_name: str) -> None:
 def _expire(action_id: str, tool_name: str, timeout: float) -> bool:
     """Reject a still-pending action as timed out.  Returns True if it was."""
     if not db.update_action_status(
-        action_id, "REJECTED", f"Hold timed out after {timeout:g} seconds.", resolved_by="system"
+        action_id,
+        "REJECTED",
+        f"Hold timed out after {timeout:g} seconds.",
+        resolved_by="system",
+        event="action.timeout",
+        detail={"tool_name": tool_name},
     ):
         return False
-    db.insert_audit_log("action.timeout", action_id=action_id, detail={"tool_name": tool_name})
     broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
     schedule(notify_action_resolved(action_id=action_id, tool_name=tool_name, status="TIMEOUT", resolved_by="system"))
     log.info("action.timeout", extra={"action_id": action_id, "tool_name": tool_name})
@@ -527,10 +549,13 @@ async def execute_approved_async(action_id: str, actor: str | None, ip_address: 
     row = db.get_action(action_id)
     if not row or row.get("status") != "APPROVED" or row.get("hold_mode") != "async":
         return
+    if _not_as_logged(row):
+        return
     try:
         payload = json.loads(row["rpc_payload"])
     except (TypeError, json.JSONDecodeError):
-        db.record_execution(action_id, "FAILED", {"error": "stored request could not be read"})
+        why = "the stored request cannot be read"
+        _record_not_sent(action_id, row["tool_name"], f"Not sent: {why}.", why, actor, ip_address)
         return
     headers = {"mcp-session-id": row["session_id"]} if row.get("session_id") else {}
     await _execute(action_id, payload, headers, row["tool_name"], actor, ip_address)
@@ -574,16 +599,15 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
         )
     if status == "REJECTED":
         why = row.get("rejection_reason") or "No reason provided."
-        return reply(
-            {"status": "REJECTED", "action_id": action_id, "reason": why},
-            f"REJECTED by reviewer: {why}. The action did not run.",
-            is_error=True,
-        )
+        text = f"REJECTED by reviewer: {why}. The action did not run."
+        if row.get("resolved_by") == "system":
+            text = f"NOT APPROVED: {why} No reviewer decided on it. The action did not run."
+        return reply({"status": "REJECTED", "action_id": action_id, "reason": why}, text, is_error=True)
     # APPROVED
     if row.get("execution_status") == EXECUTION_UNKNOWN and _was_interrupted(row):
         return reply(
             {"status": "APPROVED", "action_id": action_id, "execution": "UNKNOWN"},
-            "Approved and sent, but the proxy was interrupted before the tool answered. "
+            "Approved, but the proxy was interrupted before the tool answered. "
             "It is not known whether the action ran. Check before trying again.",
             is_error=True,
         )
@@ -595,8 +619,13 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
     try:
         upstream = json.loads(row.get("execution_result") or "{}")
     except json.JSONDecodeError:
-        upstream = {"result": {"content": [{"type": "text", "text": row.get("execution_result") or ""}]}}
-    if row["execution_status"] == "SUCCEEDED" and isinstance(upstream.get("result"), dict):
+        # Stored by a version that cut long results.
+        text = f"The answer was too long to keep. This is how it began: {row.get('execution_result')}"
+        upstream = {"result": {"content": [{"type": "text", "text": text}]}}
+    if row["execution_status"] == "SUCCEEDED" and not isinstance(upstream.get("result"), dict):
+        # Not what MCP asks for, but it is the tool's answer: pass it on as in wait mode.
+        return {"jsonrpc": "2.0", "id": rpc_id, "result": upstream.get("result")}
+    if row["execution_status"] == "SUCCEEDED":
         # The tool's own result, content and structuredContent exactly as the upstream sent
         # them.  Escrow's fields go in _meta: merged into structuredContent they would break
         # a strict output schema and could overwrite a field of the same name.
@@ -614,9 +643,11 @@ def get_result(rpc_id: Any, action_id: Any, caller: str | None, caller_role: str
         return {"jsonrpc": "2.0", "id": rpc_id, "result": result}
     err = upstream.get("error") or (upstream.get("result") or {}).get("content")
     if row["execution_status"] == EXECUTION_UNKNOWN:
+        timed_out = isinstance(err, dict) and err.get("code") == -32001
+        what = "the upstream did not answer in time" if timed_out else "no usable answer came back"
         return reply(
             {"status": "APPROVED", "action_id": action_id, "execution": "UNKNOWN", "error": err},
-            "Approved and sent, but the upstream did not answer in time. Outcome unknown: the tool may have run. "
+            f"Approved and sent, but {what}. Outcome unknown: the tool may have run. "
             "Do not retry blindly; check whether it took effect first.",
             is_error=True,
         )
@@ -657,14 +688,16 @@ def withdraw_cancelled(
     sent_upstream = False
     for row in held:
         action_id = row["id"]
-        if db.update_action_status(action_id, "REJECTED", CANCELLED_REASON, resolved_by="system"):
-            db.insert_audit_log(
-                "action.cancelled",
-                action_id=action_id,
-                actor=submitted_by,
-                ip_address=ip_address,
-                detail={"tool_name": row["tool_name"], "why": "agent_cancelled"},
-            )
+        if db.update_action_status(
+            action_id,
+            "REJECTED",
+            CANCELLED_REASON,
+            resolved_by="system",
+            event="action.cancelled",
+            actor=submitted_by,
+            ip_address=ip_address,
+            detail={"tool_name": row["tool_name"], "why": "agent_cancelled"},
+        ):
             broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
             _tell_it_was_withdrawn(action_id, row["tool_name"])
             log.info("action.cancelled", extra={"action_id": action_id, "tool_name": row["tool_name"]})

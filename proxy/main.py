@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import os
 import time
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -22,6 +23,7 @@ from .notifications import finish, notify_action_resolved, notify_agent_signatur
 from .proxy_engine import (
     RESULT_TOOL,
     RESULT_TOOL_DEFINITION,
+    close_unfinished,
     expire_async_holds,
     get_result,
     interrupt_running,
@@ -73,11 +75,13 @@ async def lifespan(app: FastAPI):
     for action_id in stale:
         broadcast("action_resolved", {"action_id": action_id, "status": "REJECTED"})
     schedule(_tell_they_were_lost(stale))
+    unfinished = close_unfinished()
     policy = policy_source()
     db.insert_audit_log(
         "server.started",
         detail={
             "stale_purged": len(stale),
+            "outcome_unknown": unfinished,
             "mode": settings.mode(),
             "policy_path": policy.get("path"),
             "policy_sha256": policy.get("sha256"),
@@ -92,6 +96,11 @@ async def lifespan(app: FastAPI):
             "policy_path": policy.get("path"),
         },
     )
+    if not settings.is_dev() and not os.environ.get("ESCROW_AUDIT_KEY"):
+        log.warning(
+            "audit.no_key",
+            extra={"why": "ESCROW_AUDIT_KEY is not set: who can write to the database can change calls and log alike"},
+        )
     sweeper = asyncio.create_task(_sweep_expired_holds())
     yield
     sweeper.cancel()

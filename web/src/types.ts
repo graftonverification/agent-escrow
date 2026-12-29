@@ -10,6 +10,8 @@ export interface EscrowAction {
   extra_inputs?: Record<string, unknown>
   // The rule that held it. Absent when the name of the tool was enough.
   hold_rule?: string | null
+  // Set when the stored call is not the one in the audit log: somebody changed the database.
+  problem?: string | null
   status: string
   rejection_reason: string | null
   submitted_by: string | null
